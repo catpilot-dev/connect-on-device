@@ -28,6 +28,14 @@ esac
 TAG="v$RELEASE_VERSION"
 ASSET="cod-$TAG.tar.gz"
 
+# static/ is built from the working-tree frontend/, so refuse to build while
+# it differs from HEAD (including untracked files).
+if [ -n "$(git status --porcelain -- frontend)" ]; then
+  echo "frontend/ has uncommitted changes; commit or stash them first:" >&2
+  git status --short -- frontend >&2
+  exit 1
+fi
+
 echo "Building frontend..."
 (cd frontend && npm run build)
 

@@ -37,6 +37,7 @@ rsync -avz \
   --exclude='.git' \
   --exclude='.gitignore' \
   --exclude='build' \
+  --exclude='dist' \
   --exclude='.envrc' \
   --exclude='.pytest_cache' \
   --exclude='.superpowers' \
