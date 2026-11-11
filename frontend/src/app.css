@@ -59,3 +59,27 @@
     @apply inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium;
   }
 }
+
+/* Map tiles: light basemaps (OSM, AMap) darkened to suit the dark UI */
+.map-tiles-dark {
+  filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(1.1) saturate(0.15);
+}
+
+/* Leaflet attribution: small, translucent, muted; hidden when empty */
+.leaflet-container .leaflet-control-attribution {
+  font-size: 10px;
+  line-height: 1.4;
+  padding: 1px 6px;
+  color: rgb(148 163 184);
+  background: rgb(15 18 25 / 0.7);
+}
+.leaflet-container .leaflet-control-attribution:empty {
+  display: none;
+}
+.leaflet-container .leaflet-control-attribution a {
+  color: rgb(148 163 184);
+  text-decoration: underline;
+}
+.leaflet-container .leaflet-control-attribution a:hover {
+  color: rgb(226 232 240);
+}

@@ -3,7 +3,7 @@
   import { fetchTileList, startTileDownload, fetchTileProgress, cancelTileDownload, deleteTile } from '../api.js'
   import { wgs84ToGcj02 } from '../gcj02.js'
   import { tileLabel, tileName } from '../tile-names.js'
-  import { getTileSource, TILE_SOURCES } from '../tileSource.js'
+  import { getTileConfig, tileLayerOptions } from '../tileSource.js'
 
   // The backend refuses tile download and delete while driving
   let { isOnroad = false } = $props()
@@ -13,7 +13,7 @@
   let L = null
   let gridLayers = []
   let resizeObserver = null
-  const tileConfig = TILE_SOURCES[getTileSource()] || TILE_SOURCES.amap
+  const tileConfig = getTileConfig()
 
   // State
   let downloaded = $state([])
@@ -239,20 +239,17 @@
 
     if (!mapContainer) return
 
-    // Center on China for AMap, wider view for CartoDB
+    // Center on China for AMap, wider view for OSM
     const center = tileConfig.gcj02 ? wgs84ToGcj02(32, 118) : [32, 118]
     map = L.map(mapContainer, {
       zoomControl: true,
-      attributionControl: false,
+      attributionControl: false,  // added below with prefix: false
       center,
       zoom: 5,
     })
+    L.control.attribution({ prefix: false }).addTo(map)
 
-    L.tileLayer(tileConfig.url, {
-      maxZoom: tileConfig.maxZoom,
-      subdomains: tileConfig.subdomains,
-      className: tileConfig.className || undefined,
-    }).addTo(map)
+    L.tileLayer(tileConfig.url, tileLayerOptions(tileConfig)).addTo(map)
 
     // Leaflet measures its container once, at init, but the surrounding flex
     // layout settles afterwards. Observe the container instead of guessing at
@@ -297,9 +294,6 @@
 </script>
 
 <style>
-  :global(.amap-dark) {
-    filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(1.1);
-  }
   :global(.tile-rect) {
     cursor: pointer;
     transition: fill-opacity 0.15s;

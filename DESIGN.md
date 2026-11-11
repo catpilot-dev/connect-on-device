@@ -9,6 +9,10 @@ everything works offline. Three things reach the network: update checks,
 map-tile downloads, and address lookup — each drive's start and end
 position is sent to nominatim.openstreetmap.org to label the route. The
 lookup is on by default and can be turned off in Settings (see below).
+Separately, the browser showing the UI loads the basemap behind route maps
+from OpenStreetMap's tile server, or from AMap when that source is chosen
+in the Tiles panel; the device is not involved. OSM's light tiles are
+darkened with a CSS filter (`map-tiles-dark` in `app.css`).
 
 The API is shaped like comma's cloud API (`/v1/...`) so the frontend — and
 any tooling written against connect — works against local data. Only

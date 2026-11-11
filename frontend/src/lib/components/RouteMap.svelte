@@ -1,7 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte'
   import { wgs84ToGcj02 } from '../gcj02.js'
-  import { getTileSource, TILE_SOURCES } from '../tileSource.js'
+  import { getTileConfig, tileLayerOptions } from '../tileSource.js'
 
   /**
    * Leaflet GPS track map with:
@@ -21,8 +21,7 @@
 
   // Dynamically import Leaflet (it accesses `window` on import)
   let L = null
-  // Unknown stored value: same default as tileSource.js (cartodb, not exported there)
-  let tileConfig = TILE_SOURCES[getTileSource()] || TILE_SOURCES.cartodb
+  let tileConfig = getTileConfig()
 
   /** Convert coord to map projection — GCJ-02 for AMap, passthrough for WGS-84 tiles */
   function toMapCoord(lat, lng) {
@@ -75,17 +74,14 @@
     const initCenter = (startLat && startLng) ? toMapCoord(startLat, startLng) : [31.23, 121.47]
     map = L.map(mapContainer, {
       zoomControl: true,
-      attributionControl: false,
+      attributionControl: false,  // added below with prefix: false
       center: initCenter,
       zoom: 13,
     })
+    L.control.attribution({ prefix: false }).addTo(map)
 
-    // Tile layer from user preference (AMap for China, CartoDB for overseas)
-    L.tileLayer(tileConfig.url, {
-      maxZoom: tileConfig.maxZoom,
-      subdomains: tileConfig.subdomains,
-      className: tileConfig.className || undefined,
-    }).addTo(map)
+    // Tile layer from user preference (AMap for China, OSM for overseas)
+    L.tileLayer(tileConfig.url, tileLayerOptions(tileConfig)).addTo(map)
 
     // Position marker
     positionMarker = L.circleMarker([0, 0], {
@@ -237,12 +233,6 @@
     }
   })
 </script>
-
-<style>
-  :global(.amap-dark) {
-    filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(1.1) saturate(0.15);
-  }
-</style>
 
 <div class="overflow-hidden relative md:h-full">
   <div
