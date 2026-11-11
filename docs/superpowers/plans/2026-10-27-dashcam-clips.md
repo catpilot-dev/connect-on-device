@@ -18,7 +18,7 @@
 - Maximum clip length **120 s**, minimum **1 s**. Bookmark window **30 s before, 30 s after** the tap.
 - Bitrates **5, 8, 12** Mbps; default **8**. Size estimate `duration_sec × bitrate_mbps / 8` MB.
 - Cameras: `road` → `fcamera.hevc`, `wide` → `ecamera.hevc`, `driver` → `dcamera.hevc`. Default selection road + wide.
-- Admission: refuse when `free_bytes − estimate_bytes < 10 GB` (`storage_management.EMERGENCY_BYTES`).
+- Admission: refuse when `free_bytes − estimate_bytes < 10 GB` (`storage_management.EMERGENCY_BYTES`). *(Since 2026-11-11 the line is the disk's emergency line, `storage_management.cleanup_thresholds(store)[1]`: 10 GiB on a small disk, 3 GiB above openpilot's deleter trigger on a large one.)*
 - Encoder on device: `<OPENPILOT_DIR>/openpilot/system/loggerd/encoderd --clip OUT START DUR --bitrate BPS --speedup 1 --metadata JSON -- seg0/<cam>.hevc seg1/<cam>.hevc ...`. Always pass `--metadata`. Stop it with **SIGKILL**, then remove the temp output and its `.lock`.
 - The software encoder (ffmpeg concat → libx264) is selected only when the encoderd binary is absent (laptop). It is never chosen on the device.
 - Offroad only: no encode starts or continues while `IsOnroad == "1"`, and the worker yields to a running user HUD render.
@@ -855,7 +855,7 @@ git commit -m "feat(clips): Clips page, navigation, docs"
 
 ---
 
-### Task 9: On-device checklist (blocking before the first v0.11.2 release)
+### Task 9: On-device checklist (planned as the gate for the first v0.11.2 release)
 
 > **2026-11-09:** `v0.11.2` was released with Step 3(b) (ignition flip) and Step 4 phone playback still open, by the user's decision. Both stay open here until they run.
 
@@ -884,7 +884,7 @@ Queue a 120 s road clip at 8 Mbps from the Clips dialog; read `encode_sec` from 
 
 Download a 12 Mbps clip to an iPhone and an Android phone from the Clips page; both play. Set `IsLiveStreaming` (start a connect livestream or `echo -n 1 > /data/params/d/IsLiveStreaming`) and queue a clip: it reaches `ready`.
 
-- [x] **Step 5: Short final segment** — 2026-11-09: last segment holds 780 frames (39 s); 1300–1380 request → `clamped: true`, `end_sec` 1359.0, clip 1180 frames / 59.0 s. (`GET /v1/route/{r}/clips` still reports the footage range as `[0, 1380]`; only the request is clamped.)
+- [x] **Step 5: Short final segment** — 2026-11-09: last segment holds 780 frames (39 s); 1300–1380 request → `clamped: true`, `end_sec` 1359.0, clip 1180 frames / 59.0 s. (`GET /v1/route/{r}/clips` still reports the footage range as `[0, 1380]`; only the request is clamped. Fixed 2026-11-10: `available_ranges` now uses the last segment's real length.)
 
 On the drive that just ended, request a window reaching into the last segment: the response has `"clamped": true` and the clip's `end_sec` matches the footage.
 
@@ -899,12 +899,12 @@ git commit -m "chore(clips): measured encode rate; on-device checklist passed"
 
 ## Deferred follow-ups (recorded 2026-10-27 after execution)
 
-Tasks 1–8 are implemented and reviewed on `v0.11.2` (commits `7b17b86..58a4891`). Task 9 above has **not** run: it needs the rebased catpilot on a device and remains the gate for the first `v0.11.2` release. Items below were found by the reviews and deliberately left for after Task 9.
+Tasks 1–8 are implemented and reviewed on `v0.11.2` (commits `7b17b86..58a4891`). When this was written Task 9 had not run and was the gate for the first `v0.11.2` release. It has since run except Step 3(b) and phone playback, and `v0.11.2` was released on 2026-11-09 with those two open (see the note under Task 9). Items below were found by the reviews and deliberately left for after Task 9.
 
 - **Retry action** on `error` rows (rewrite the sidecar as `queued`; inputs are already recorded).
 - **Requeue cap**: the per-tick stranded-clip requeue has no attempt limit, so a persistent post-encode disk error re-encodes on every parked tick.
 - **Stale route view** can over-clamp a window within 2 min of a rescan (`CACHE_TTL`); check `resolve_segment_path(..., last+1, ...)` before clamping.
-- **Delete then re-create the same name within 1 s** lets the old encode overwrite the new sidecar; tag sidecars with an encode id.
+- **Delete then re-create the same name within 1 s** lets the old encode overwrite the new sidecar; tag sidecars with an encode id. *(Fixed 2026-11-10: the worker checks the sidecar's identity before each write, `clips._is_current`.)*
 - **Lone UTF-16 surrogate in a name** passes validation and 500s on serve; add `\ud800-\udfff` to the forbidden set.
 - **NaN/Infinity** in a sidecar field other than the estimate reaches the listing JSON as literal `NaN`.
 - `kill_stray_encoders` also kills a comma-connect `encoderd --clip` if one is running at COD start; document or narrow the match.

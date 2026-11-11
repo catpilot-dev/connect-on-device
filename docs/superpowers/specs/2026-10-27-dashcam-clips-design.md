@@ -63,7 +63,7 @@ HTTP surface.
 - A clip that is silently missing frames, or spans a gap in the recording,
   without saying so. Better to refuse than to hand over evidence with a hole.
 - Any effect on a moving car. Creating, encoding or serving clips must obey
-  the onroad guard exactly like HUD renders and screencast.
+  the onroad guard exactly like HUD renders.
 - Losing a clip to cleanup, an update, or a reboot mid-encode.
 - A phone that can't play the result. H.264 baseline/main in a plain MP4
   with `faststart`, nothing exotic.
@@ -82,8 +82,10 @@ HTTP surface.
   task 0 of this work; until it is done, `make_release.sh` must not be run
   on the branch (a rolling release built at `0.11.1` would be offered to
   every 0.11.1 device). Device testing uses `deploy_dev.sh` (rsync) only.
-  No release is cut from `v0.11.2` until the general 0.11.2 port has
-  landed and the on-device checklist below has passed.
+  The plan was to cut no release from `v0.11.2` until the general 0.11.2
+  port had landed and the on-device checklist below had passed. As it
+  happened, `v0.11.2` was released on 2026-11-09 with two checklist items
+  still open (see Done criteria).
 - **The encoder is a black box, with sharp edges** (verified against
   `clip_encoder.cc`, `video_writer.cc`, `common/util.h` at the tag):
   `encoderd --clip OUTPUT START DURATION [--bitrate BPS] [--speedup N]
@@ -182,10 +184,9 @@ error (string|null), size (bytes, when ready), encode_sec (when ready)
   re-discovers it, and any sidecar left in `encoding` is re-queued (its
   temp file removed). No in-memory-only state that a reboot loses.
 - Offroad gate: the worker only starts an encode while offroad, polls
-  `IsOnroad` about once a second during an encode, and on onroad SIGKILLs
-  the encoder, deletes the temp file and its `.lock`, and sets the clip back
-  to `queued`. It resumes when the car is parked again. This mirrors
-  `screencast.py`.
+  the onroad state about once a second during an encode, and on onroad
+  SIGKILLs the encoder, deletes the temp file and its `.lock`, and sets the
+  clip back to `queued`. It resumes when the car is parked again.
 - The worker also waits while a user HUD render is running (same rule
   `screenshot_worker` follows), so two CPU-heavy jobs never overlap.
 - Free-space admission: **see "Admission rule" below.**
@@ -243,9 +244,11 @@ error (string|null), size (bytes, when ready), encode_sec (when ready)
 
 My call, made easy by the two-minute cap (worst case ≈ 540 MB for three
 cameras at 12 Mbps): a request is **refused when free space minus the
-estimate would fall below COD's 10 GB emergency line**, the point where COD
-itself starts deleting saved routes and openpilot's deleter (5 GB) is
-near. The rule is enforced twice: at `POST` (refuse with a message that
+estimate would fall below COD's emergency line**, the point where COD
+itself starts deleting saved routes and openpilot's deleter is near. (The
+line was a fixed 10 GB when this was written; since 2026-11-11 it is 10 GiB
+on a small disk and 3 GiB above the deleter's trigger, max(5 GiB, 10 % of
+the disk), on a large one.) The rule is enforced twice: at `POST` (refuse with a message that
 names free space and the estimate) and in the worker before each encode (a
 clip that no longer fits goes to `error` with the same message). The
 dialog shows free space next to the size estimate.
@@ -298,13 +301,17 @@ Listing stays allowed.
 
 - **Merge to `v0.11.2`:** the pytest and vitest suites above pass on a
   laptop with the fake encoder and the ffmpeg path.
-- **First `v0.11.2` release (blocking, needs the rebased catpilot on the
-  device):** encode-rate constant measured and committed; SIGKILL leaves no
-  temp, lock or stray sidecar; onroad flip mid-encode re-queues and resumes;
-  a 1928×1208 12 Mbps clip plays on an iPhone and an Android phone from the
-  Clips page; a clip encodes correctly while `IsLiveStreaming` has
-  `stream_encoderd` running (Venus shared); a request spanning a short
-  final segment is clamped, not truncated.
+- **Device checklist (needs the rebased catpilot on the device; planned as
+  the gate for the first `v0.11.2` release):** encode-rate constant measured
+  and committed; SIGKILL leaves no temp, lock or stray sidecar; onroad flip
+  mid-encode re-queues and resumes; a 1928×1208 12 Mbps clip plays on an
+  iPhone and an Android phone from the Clips page; a clip encodes correctly
+  while `IsLiveStreaming` has `stream_encoderd` running (Venus shared); a
+  request spanning a short final segment is clamped, not truncated.
+- **Status:** `v0.11.2` was released on 2026-11-09, by the user's decision,
+  with two of these still open: the onroad flip mid-encode and phone
+  playback. The others passed that day; Task 9 in the plan records each
+  result. The two open checks remain to be run.
 
 ## Out of scope but prerequisite
 

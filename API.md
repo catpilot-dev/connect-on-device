@@ -229,7 +229,7 @@ Set or update a route note.
 ```
 
 ### `POST /v1/route/{routeName}/preserve`
-Mark route as preserved (starred). Preserved routes are protected from cleanup.
+Mark route as preserved (starred). Cleanup keeps preserved routes unless free space drops below the emergency line (10 GB on a small disk; 10 % of the disk plus 3 GiB on a large one).
 
 **Response:**
 ```json
@@ -340,18 +340,16 @@ Start a HUD video render job.
 ```json
 {
   "start": 0,
-  "end": 240,
-  "quality": "high"
+  "end": 240
 }
 ```
 
 | Param | Default | Description |
 |-------|---------|-------------|
-| `start` | `0` | Start time in seconds |
-| `end` | full route | End time in seconds |
-| `quality` | _(none)_ | Preset: `high` (native 2160x1080, 20fps), `medium` (1080x540, 20fps), `low` (1080x540, 10fps) |
-| `scale` | _(none)_ | Custom ffmpeg scale filter, e.g. `"1080:540"` |
-| `fps` | `20` | Output framerate |
+| `start` | `0` | Start time in seconds (rounded to a whole second) |
+| `end` | full route | End time in seconds (rounded to a whole second) |
+
+The renderer has one output format (the full-size layout at 20 fps); other body fields are ignored.
 
 **Response:**
 ```json
@@ -360,9 +358,12 @@ Start a HUD video render job.
   "elapsed_sec": 0,
   "total_sec": 240,
   "estimated_mb": 90,
-  "wall_duration": 1230
+  "wall_duration": 1215
 }
 ```
+`status` is `complete` straight away when that range is already rendered. `estimated_mb` and `wall_duration` are rough estimates.
+
+Errors (`{"error": "..."}`): `400` invalid range; `409` a HUD video for another route is still rendering (one render runs at a time), or the vehicle is driving; `503` rendering is not available on this device.
 
 ### `GET /v1/route/{routeName}/hud/progress`
 Poll render progress.
@@ -375,20 +376,17 @@ Poll render progress.
   "total_sec": 240
 }
 ```
-Status values: `idle`, `rendering`, `complete`, `error`.
+Status values: `idle` (no render for this route, for example after a server restart), `rendering`, `complete`, `error` (with an `error` string; this includes a render process that exited without finishing and a render stopped because the vehicle went onroad).
 
 ### `POST /v1/route/{routeName}/hud/cancel`
-Cancel a running render job.
+Stop a running render and discard its partial output. A finished render is never deleted.
 
-**Response:**
-```json
-{"status": "cancelled"}
-```
+**Response:** `{"status": "cancelled"}`, or `{"status": "idle"}` when nothing was running.
 
-### `GET /v1/route/{routeName}/hud/video`
-Download the rendered HUD MP4 video.
+### `GET /v1/route/{routeName}/hud/video?start=<sec>&end=<sec>`
+Download the finished HUD MP4 for exactly that range (the same `start`/`end` sent to `prerender`).
 
-**Response:** `video/mp4` file. Returns 404 if render is not complete.
+**Response:** `video/mp4` file. `400` if `start`/`end` are missing; `404` (`{"error": "..."}`) if that range has no finished render; `409` while the vehicle is driving.
 
 ---
 
@@ -441,7 +439,7 @@ The window is clamped to the footage that exists; `clamped` reports whether that
       "size": null,
       "error": null,
       "provenance": {"wall_start_epoch": null, "gps": null},
-      "eta_sec": 5.0
+      "eta_sec": 2.47
     }
   ],
   "clamped": false
@@ -531,23 +529,6 @@ Server health check.
 ```json
 {"status": "ok"}
 ```
-
----
-
-## Stubs
-
-These endpoints return empty/error responses for frontend compatibility:
-
-| Endpoint | Response |
-|----------|----------|
-| `GET /v1/devices/{dongleId}/athena_offline_queue` | `[]` |
-| `GET /v1/devices/{dongleId}/bootlogs` | `[]` |
-| `GET /v1/devices/{dongleId}/crashlogs` | `[]` |
-| `GET /v1/devices/{dongleId}/users` | `[]` |
-| `GET /v1/devices/{dongleId}/firehose_stats` | 501 |
-| `POST /v1/devices/{dongleId}/unpair` | 501 |
-| `GET /v1/prime/subscription` | 501 |
-| `GET /v1/prime/subscribe_info` | 501 |
 
 ---
 
