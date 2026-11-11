@@ -1,7 +1,9 @@
 <script>
   import { onMount } from 'svelte'
+  import { get } from 'svelte/store'
   import { dongleId, selectedRoute, isMetric } from './lib/stores.js'
-  import { fetchDevices, fetchIsOnroad, fetchParams, fetchUpdates, applyUpdates } from './lib/api.js'
+  import { fetchDevices, fetchIsOnroad, fetchToggles, fetchUpdates, applyUpdates } from './lib/api.js'
+  import { parseRoutePath, routeHistoryAction } from './lib/nav.js'
   import DeviceHeader from './lib/components/DeviceHeader.svelte'
   import UpdateBanner from './lib/components/UpdateBanner.svelte'
   import RouteListPage from './lib/pages/RouteListPage.svelte'
@@ -35,13 +37,6 @@
 
   let page = $state(parsePage())
 
-  function parseRoutePath() {
-    // URL: /{dongleId}/{localId}/{start?}/{end?}
-    const parts = location.pathname.split('/').filter(Boolean)
-    if (parts[0] === 'tiles') return null
-    return parts.length >= 2 ? parts[1] : null  // local_id
-  }
-
   // ── Screen wake lock ─────────────────────────────────────────────────────
   // Keeps the phone screen on while COD is open.
   // Re-acquires automatically after tab visibility is restored (e.g. unlock).
@@ -65,40 +60,37 @@
     return () => clearInterval(timer)
   }
 
-  onMount(async () => {
-    // Fetch all startup data in parallel
-    const [onroadResult, devicesResult, paramsResult, updatesResult] = await Promise.allSettled([
-      fetchIsOnroad(),
-      fetchDevices(),
-      fetchParams(),
-      fetchUpdates(),
-    ])
-    isOnroad = onroadResult.status === 'fulfilled' ? onroadResult.value : false
-    if (devicesResult.status === 'fulfilled' && devicesResult.value?.length > 0) {
-      dongleId.set(devicesResult.value[0].dongle_id)
-    } else if (devicesResult.status === 'rejected') {
-      error = devicesResult.reason?.message ?? 'Connection error'
-    }
-    if (paramsResult.status === 'fulfilled') {
-      isMetric.set(paramsResult.value.IsMetric !== '0')
-    }
-    if (updatesResult.status === 'fulfilled') {
-      updates = updatesResult.value
-    }
+  onMount(() => {
+    // Startup data in parallel; each applies as soon as it resolves. The update
+    // check can take tens of seconds offline, so nothing waits for it.
+    fetchIsOnroad().then(v => { isOnroad = v }).catch(() => {})
+    fetchDevices().then(devices => {
+      if (devices?.length > 0) dongleId.set(devices[0].dongle_id)
+    }).catch(e => { error = e?.message ?? 'Connection error' })
+    fetchToggles().then(t => {
+      if (typeof t?.IsMetric === 'boolean') isMetric.set(t.IsMetric)
+    }).catch(() => {})
+    fetchUpdates().then(u => { updates = u }).catch(() => {})
 
     page = parsePage()
-    const initialRoute = parseRoutePath()
+    const initialRoute = parseRoutePath(location.pathname)
     if (initialRoute) selectedRoute.set(initialRoute)
 
-    // Sync selectedRoute → URL (pushState only on route switch)
+    // Sync selectedRoute → history. Opening a route from the list pushes an
+    // entry (RouteDetailPage then finalises the URL with replaceState), so
+    // Back returns to the list; the in-app back pops that entry again.
     let lastRoute = initialRoute
+    let listBelow = false
     const unsub = selectedRoute.subscribe(route => {
       if (route === lastRoute) return
       lastRoute = route
       if (route && page === 'clips') page = 'routes'  // opened from a clip row
-      if (!route && page === 'routes') {
-        history.pushState(null, '', '/routes')
-      }
+      const { action, path } = routeHistoryAction(route, {
+        page, pathname: location.pathname, dongleId: get(dongleId), listBelow,
+      })
+      if (action === 'push') history.pushState(null, '', path)
+      else if (action === 'back') history.back()
+      listBelow = !!route && action === 'push'
     })
 
     window.addEventListener('popstate', () => {
@@ -109,8 +101,9 @@
       //   return
       // }
       page = p
-      const route = parseRoutePath()
+      const route = parseRoutePath(location.pathname)
       lastRoute = route
+      listBelow = false
       selectedRoute.set(route)
     })
 
@@ -120,9 +113,10 @@
   })
 
   function showRoutes() {
+    const fromRoute = get(selectedRoute) != null
     page = 'routes'
-    selectedRoute.set(null)
-    history.pushState(null, '', '/routes')
+    selectedRoute.set(null)  // leaving a route: the subscriber updates history
+    if (!fromRoute && location.pathname !== '/routes') history.pushState(null, '', '/routes')
   }
 
   function showTiles() {
@@ -162,7 +156,14 @@
   }
 
   async function handleUpdate() {
-    const data = await applyUpdates()
+    let data
+    try {
+      data = await applyUpdates()
+    } catch (e) {
+      // A partial failure can still have updated COD, which restarts the server
+      if (e.body?.cod_updated) setTimeout(() => location.reload(), 4000)
+      throw e
+    }
     if (data.cod_updated) {
       // Server will restart — reload page after delay
       setTimeout(() => location.reload(), 4000)
@@ -248,17 +249,17 @@
       <!-- {:else if page === 'dashboard'}
         <DashboardPage {isOnroad} /> -->
       {:else if page === 'tiles'}
-        <TileManager />
+        <TileManager {isOnroad} />
       {:else if page === 'settings'}
         <SettingsPage {isOnroad} />
       {:else if page === 'plugins'}
-        <PluginsPage />
+        <PluginsPage {isOnroad} onOpenTiles={showTiles} />
       {:else if page === 'screenshots'}
         <ScreenshotsPage />
       {:else if page === 'clips'}
         <ClipsPage />
       {:else if $selectedRoute}
-        <RouteDetailPage />
+        <RouteDetailPage {isOnroad} />
       {:else}
         <RouteListPage />
       {/if}

@@ -1,7 +1,8 @@
 <script>
-  import { onMount, onDestroy } from 'svelte'
-  import { selectedRoute, dongleId, isMetric } from '../stores.js'
-  import { CLIP_BOOKMARK_PAD_SEC, fetchRoute, fetchRouteFiles, fetchAllCoords, fetchAllEventsWithProgress, enrichRoute, prerenderHud, hudProgress, hudVideoUrl, cancelHudRender, saveNote, addBookmark, updateBookmark, deleteBookmark, takeScreenshot, fetchScreenshotByTime, fetchDashboardTelemetry, fetchHudData } from '../api.js'
+  import { onMount, onDestroy, untrack } from 'svelte'
+  import { selectedRoute, isMetric } from '../stores.js'
+  import { CLIP_BOOKMARK_PAD_SEC, fetchRoute, fetchRouteFiles, fetchAllCoords, fetchAllEventsWithProgress, enrichRoute, prerenderHud, hudProgress, hudVideoUrl, cancelHudRender, saveNote, addBookmark, updateBookmark, deleteBookmark, takeScreenshot, fetchScreenshotByTime, fetchDashboardTelemetry, fetchHudData, responseError } from '../api.js'
+  import { hudWindow, segmentsInRange, nextHudPoll } from '../playback-logic.js'
   import { formatDate, formatDistance, formatDuration, getRouteDurationMs, formatAbsoluteTimeHM } from '../format.js'
   import { buildTimelineEvents } from '../derived.js'
   import snarkdown from 'snarkdown'
@@ -24,6 +25,8 @@
   import { WIDGET_REGISTRY, loadLayout, saveLayout, resolveWidgetDef } from '../components/dashboard/registry.js'
   import WidgetPicker from '../components/dashboard/WidgetPicker.svelte'
 
+  let { isOnroad = false } = $props()
+
   let route = $state(null)
   let files = $state(null)
   let coords = $state([])
@@ -41,11 +44,12 @@
   let clipEnd = $state(0)
   let clipToast = $state(null)
   let clipToastTimer = null
+  // Player duration, or the segment count until the player reports one
   const routeDurationSec = $derived(duration || (route?.maxqlog != null ? (route.maxqlog + 1) * 60 : 0))
 
   function openClipFromSelection() {
     clipStart = selectionStart || 0
-    clipEnd = selectionEnd > 0 ? selectionEnd : duration || ((route.maxqlog + 1) * 60)
+    clipEnd = selectionEnd > 0 ? selectionEnd : routeDurationSec
     clipOpen = true
   }
 
@@ -64,6 +68,7 @@
     clipToastTimer = setTimeout(() => { clipToast = null }, 6000)
   }
   let isPlaying = $state(false)
+  let playbackRate = $state(1)
   // HUD download (pre-render to MP4)
   let dlRendering = $state(false)
   let dlReady = $state(false)
@@ -71,35 +76,22 @@
   let dlElapsed = $state(0)
   let dlTotal = $state(0)
   let dlPhase = $state('')
-  let dlFrame = $state(0)
-  let dlTotalFrames = $state(0)
-  let dlRemainingSec = $state(0)
-  let dlPostElapsed = $state(0)
-  let dlPostTotal = $state(0)
   let dlRenderStart = $state(0)
+  let dlRenderEnd = $state(0)   // range sent to prerenderHud; the download asks for exactly this
   let dlPollTimer = null
+  let dlPollFailures = 0
+  let dlGen = 0                 // bumped on close/cancel/unmount so in-flight polls are dropped
 
-  // Quality slider: controls resolution continuously (0-100)
-  // Single-pass render at 0.2x replay speed → 25fps unique route content from 5fps capture
-  let dlQualityPct = $state(100)
-  const DL_RECORD_SPEED = 0.2
-  const DL_FPS = 20
-  // Resolution: slider interpolates width from 540 to 2160 (height is half)
-  // Round to even — libx264 requires dimensions divisible by 2
-  const dlWidth = $derived(Math.round((540 + (dlQualityPct / 100) * 1620) / 2) * 2)   // 540 → 2160
-  const dlHeight = $derived(Math.round((dlWidth / 2) / 2) * 2)                         // 270 → 1080
-  // Use scale filter when below native (2160x1080)
-  const dlScale = $derived(dlQualityPct < 100 ? `${dlWidth}:${dlHeight}` : null)
-  // Bitrate scales roughly with pixel count (quadratic with width)
-  const dlBitrate = $derived(0.4 + 2.6 * Math.pow(dlQualityPct / 100, 2))   // ~0.4 → 3.0 Mbps
+  // Estimates only: the backend's "high" preset bitrate and its render-speed estimate
+  const DL_BITRATE_MBPS = 3.0
+  const DL_RENDER_SPEED = 0.2
   const dlDurationSec = $derived(
-    (selectionEnd > 0 ? selectionEnd : duration || ((route?.maxqlog ?? 0) + 1) * 60) - (selectionStart || 0)
+    (selectionEnd > 0 ? selectionEnd : routeDurationSec) - (selectionStart || 0)
   )
-  const dlEstimatedMB = $derived(Math.round(dlDurationSec * dlBitrate / 8))
-  // Single-pass render at 0.2x speed + setup overhead
-  const dlEstimatedRenderSec = $derived(Math.round(dlDurationSec / DL_RECORD_SPEED + 30))
+  const dlEstimatedMB = $derived(Math.round(dlDurationSec * DL_BITRATE_MBPS / 8))
+  const dlEstimatedRenderSec = $derived(Math.round(dlDurationSec / DL_RENDER_SPEED + 30))
 
-  // HUD mode: null (normal), 'stream', 'download'
+  // HUD mode: null (normal) or 'download'
   let hudMode = $state(null)
 
   let screenshotBusy = $state(false)
@@ -112,7 +104,6 @@
   let showHud = $state(false)
   let hudFrames = $state([])
   let hudLoading = $state(false)
-  let hudLoadedRange = $state(null)  // {start, end} of loaded segment range
 
   let noteText = $state('')
   let editingNote = $state(false)
@@ -124,12 +115,13 @@
 
   // Restore selection from URL path: /{dongleId}/{localId}/{start}/{end}
   const _urlParts = location.pathname.split('/').filter(Boolean)
-  let selectionStart = $state(parseInt(_urlParts[2]) || 0)
+  const _urlStart = parseInt(_urlParts[2]) || 0
+  let selectionStart = $state(_urlStart)
   let selectionEnd = $state(parseInt(_urlParts[3]) || 0)
   const selectionTimeRange = $derived.by(() => {
     const st = route?.start_time
     if (!st) return ''
-    const effEnd = selectionEnd > 0 ? selectionEnd : duration || ((route?.maxqlog ?? 0) + 1) * 60
+    const effEnd = selectionEnd > 0 ? selectionEnd : routeDurationSec
     const s = formatAbsoluteTimeHM(st, selectionStart || 0)
     const e = formatAbsoluteTimeHM(st, effEnd)
     if (!s) return ''
@@ -216,12 +208,9 @@
       noteText = r.notes || ''
       metaBookmarks = r.bookmarks || []
 
-      // Seek to selection start from URL (after video player mounts)
-      if (selectionStart > 0) {
-        currentTime = selectionStart
-        await new Promise(r => setTimeout(r, 100))
-        videoPlayer?.seek(selectionStart)
-      }
+      // Start at the selection from the URL; the player seek waits for the
+      // player to mount (initialSeek effect below)
+      if (selectionStart > 0) currentTime = selectionStart
 
       // Fetch coords in background (non-blocking)
       fetchAllCoords(r).then(c => coords = c).catch(() => {})
@@ -244,10 +233,23 @@
     }
   })
 
+  // The player mounts only after loading ends, and an HLS seek needs metadata
+  let initialSeek = _urlStart > 0 ? _urlStart : null
+  $effect(() => {
+    if (initialSeek == null || !videoPlayer || !(duration > 0)) return
+    const t = initialSeek
+    initialSeek = null
+    untrack(() => videoPlayer.seek(t))
+  })
+
+  let destroyed = false
   onDestroy(() => {
+    destroyed = true
     document.removeEventListener('fullscreenchange', onFullscreenChange)
     document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
-    if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null }
+    stopDlPoll()
+    hudPrefetchToken++
+    dashLoadToken++
   })
 
   function goBack() {
@@ -264,6 +266,7 @@
   }
 
   function handleRate(r) {
+    playbackRate = r
     videoPlayer?.setPlaybackRate(r)
   }
 
@@ -303,89 +306,109 @@
     hdSource = sourceId
   }
 
-  // Segments already fetched — hudLoadedRange is only a min/max envelope, so
-  // it cannot tell gaps apart once ranges merge; this can.
+  // Segments whose HUD data has been fetched. Decided per segment so gaps
+  // between loaded stretches are seen.
   let hudLoadedSegs = new Set()
+  // Segment -> time of its last failed fetch; not retried for HUD_RETRY_MS so a
+  // failing segment is not re-requested on every time update.
+  let hudFailedAt = new Map()
+  const HUD_RETRY_MS = 10000
 
   function mergeHudFrames(newFrames, start, end) {
     const existing = new Set(hudFrames.map(f => f.t))
     hudFrames = [...hudFrames, ...newFrames.filter(f => !existing.has(f.t))].sort((a, b) => a.t - b.t)
-    hudLoadedRange = hudLoadedRange
-      ? { start: Math.min(hudLoadedRange.start, start), end: Math.max(hudLoadedRange.end, end) }
-      : { start, end }
-    for (let s = Math.floor(start / 60); s * 60 < end; s++) hudLoadedSegs.add(s)
+    for (const s of segmentsInRange(start, end)) { hudLoadedSegs.add(s); hudFailedAt.delete(s) }
+  }
+
+  function hudRecentlyFailed(seg) {
+    const at = hudFailedAt.get(seg)
+    return at != null && Date.now() - at < HUD_RETRY_MS
   }
 
   // Background fill of the rest of the route after the playhead window is
   // up, two segments per request. Server caches per segment, so overlap with
-  // seek-triggered loads is cheap. Cancelled by toggle-off or route change.
+  // seek-triggered loads is cheap. Cancelled by toggle-off or leaving the page.
   let hudPrefetchToken = 0
   async function prefetchRemainingHud(localId) {
     const token = ++hudPrefetchToken
-    const totalEnd = duration || ((route.maxqlog + 1) * 60)
+    const totalEnd = routeDurationSec
     for (let s = 0; s * 60 < totalEnd; s += 2) {
       if (!showHud || token !== hudPrefetchToken || route?.local_id !== localId) return
-      if (hudLoadedSegs.has(s) && hudLoadedSegs.has(s + 1)) continue
       const start = s * 60
       const end = Math.min((s + 2) * 60, totalEnd)
+      const segs = segmentsInRange(start, end)
+      if (segs.every(n => hudLoadedSegs.has(n) || hudRecentlyFailed(n))) continue
       try {
-        mergeHudFrames(await fetchHudData(localId, start, end), start, end)
-      } catch { return }
+        const frames = await fetchHudData(localId, start, end)
+        if (token !== hudPrefetchToken) return
+        mergeHudFrames(frames, start, end)
+      } catch (e) {
+        for (const n of segs) hudFailedAt.set(n, Date.now())
+        if (e.status === 409) return  // onroad: every request would be refused
+      }
     }
   }
 
   async function toggleHudOverlay() {
     showHud = !showHud
     if (!showHud) { hudPrefetchToken++; return }
-    if (!hudFrames.length && route) {
-      // The playhead locates the segment — load its ±1-segment window first
-      // so the overlay appears in seconds, then fill the rest in background.
-      hudLoading = true
-      const seg = Math.floor(currentTime / 60)
-      const totalEnd = duration || ((route.maxqlog + 1) * 60)
-      const start = Math.max(0, (seg - 1) * 60)
-      const end = Math.min((seg + 2) * 60, totalEnd)
-      try {
-        mergeHudFrames(await fetchHudData(route.local_id, start, end), start, end)
-      } catch (e) {
-        console.warn('HUD data load failed:', e)
-      }
-      hudLoading = false
-      prefetchRemainingHud(route.local_id)
-    }
+    if (!route) return
+    // The playhead locates the segment — load its ±1-segment window first
+    // so the overlay appears in seconds, then fill the rest in background.
+    await ensureHudData(currentTime)
+    if (showHud && !destroyed) prefetchRemainingHud(route.local_id)
   }
 
-  // Load more HUD data when playback moves outside loaded range
+  // Load HUD data when the playhead is in a segment that has none yet
   async function ensureHudData(t) {
     if (!showHud || !route || hudLoading) return
-    if (hudLoadedRange && t >= hudLoadedRange.start && t <= hudLoadedRange.end) return
-
-    // Load the segment containing t (± 1 segment buffer)
     const seg = Math.floor(t / 60)
-    const start = Math.max(0, (seg - 1)) * 60
-    const end = Math.min((seg + 2) * 60, (route.maxqlog + 1) * 60)
+    if (hudLoadedSegs.has(seg) || hudRecentlyFailed(seg)) return
+    const { start, end } = hudWindow(t, routeDurationSec)
+    const localId = route.local_id
     hudLoading = true
     try {
-      mergeHudFrames(await fetchHudData(route.local_id, start, end), start, end)
-    } catch {}
+      const frames = await fetchHudData(localId, start, end)
+      if (!destroyed && route?.local_id === localId) mergeHudFrames(frames, start, end)
+    } catch (e) {
+      // Not marked loaded: a refused or failed window is fetched again later
+      hudFailedAt.set(seg, Date.now())
+      console.warn('HUD data load failed:', e)
+    }
     hudLoading = false
+  }
+
+  // The overlay is unavailable while driving (its data requests are refused)
+  $effect(() => {
+    if (isOnroad && untrack(() => showHud)) {
+      showHud = false
+      hudPrefetchToken++
+    }
+  })
+
+  // Revoking right after click() can abort the download on some WebKit versions
+  function saveBlob(blob, filename) {
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 10000)
   }
 
   async function handleScreenshot() {
     if (!route || screenshotBusy) return
     screenshotBusy = true
     try {
-      const res = await takeScreenshot(route.local_id, currentTime, hdSource || 'qcamera')
+      // The backend extracts from fcamera/ecamera/dcamera; the qcamera stream
+      // is the road camera.
+      const res = await takeScreenshot(route.local_id, currentTime, hdSource || 'fcamera')
       const blob = await res.blob()
       // Extract filename from Content-Disposition header, or build fallback
       const cd = res.headers.get('Content-Disposition') || ''
       const match = cd.match(/filename="?([^"]+)"?/)
       const filename = match ? match[1] : 'screenshot.jpg'
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = filename
-      a.click()
-      URL.revokeObjectURL(a.href)
+      saveBlob(blob, filename)
     } catch (e) {
       console.error('Screenshot failed:', e)
     } finally {
@@ -394,40 +417,32 @@
   }
 
   function restoreVideoDefaults() {
-    videoPlayer?.setPlaybackRate(1.0)
+    playbackRate = 1
     videoPlayer?.pause()
+    videoPlayer?.setPlaybackRate(1.0)
     isPlaying = false
   }
 
-  function formatRemaining(sec) {
-    if (!sec || sec <= 0) return ''
-    const m = Math.floor(sec / 60)
-    const s = Math.round(sec % 60)
-    return m > 0 ? `${m}m ${s}s` : `${s}s`
+  function stopDlPoll() {
+    dlGen++
+    if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null }
   }
 
   async function startDownload() {
-    if (dlRendering || dlReady) return
+    if (dlRendering || dlReady || isOnroad || !route) return
+    const start = selectionStart || 0
+    const end = selectionEnd > 0 ? selectionEnd : routeDurationSec
     dlRendering = true
     dlReady = false
     dlError = null
     dlElapsed = 0
     dlTotal = 0
     dlPhase = ''
-    dlFrame = 0
-    dlTotalFrames = 0
-    dlRemainingSec = 0
-    dlPostElapsed = 0
-    dlPostTotal = 0
-    dlRenderStart = selectionStart || 0
+    dlRenderStart = start
+    dlRenderEnd = end
 
     try {
-      const start = selectionStart || 0
-      const end = selectionEnd > 0 ? selectionEnd : duration || ((route.maxqlog + 1) * 60)
-      const res = await prerenderHud(route.local_id, start, end, {
-        scale: dlScale,
-        fps: DL_FPS,
-      })
+      const res = await prerenderHud(route.local_id, start, end)
 
       if (res.status === 'complete') {
         dlRendering = false
@@ -442,38 +457,10 @@
       videoPlayer?.seek(start)
 
       // Poll for progress — seek video preview to follow render position
-      dlPollTimer = setInterval(async () => {
-        try {
-          const p = await hudProgress(route.local_id)
-          dlElapsed = p.elapsed_sec || 0
-          dlTotal = p.total_sec || dlTotal
-          dlPhase = p.phase || ''
-          dlFrame = p.frame || 0
-          dlTotalFrames = p.total_frames || dlTotalFrames
-          dlRemainingSec = p.remaining_sec ?? dlRemainingSec
-          dlPostElapsed = p.post_elapsed_sec ?? dlPostElapsed
-          dlPostTotal = p.post_total_sec ?? dlPostTotal
-
-          // Update playhead to follow render position
-          if (p.elapsed_sec != null && p.status === 'rendering') {
-            currentTime = dlRenderStart + (p.elapsed_sec || 0)
-          }
-
-          if (p.status === 'complete') {
-            clearInterval(dlPollTimer)
-            dlPollTimer = null
-            dlRendering = false
-            dlReady = true
-            restoreVideoDefaults()
-          } else if (p.status === 'error') {
-            clearInterval(dlPollTimer)
-            dlPollTimer = null
-            dlRendering = false
-            dlError = p.error || 'Render failed'
-            restoreVideoDefaults()
-          }
-        } catch { /* ignore poll errors */ }
-      }, 2000)
+      stopDlPoll()
+      dlPollFailures = 0
+      const gen = dlGen
+      dlPollTimer = setInterval(() => pollHudProgress(gen), 2000)
     } catch (e) {
       dlRendering = false
       dlError = e.message
@@ -481,16 +468,42 @@
     }
   }
 
+  async function pollHudProgress(gen) {
+    let p = null
+    try { p = await hudProgress(route.local_id) } catch { /* counted below */ }
+    if (gen !== dlGen) return  // closed, cancelled or left while in flight
+    const r = nextHudPoll(p, dlPollFailures)
+    dlPollFailures = r.failures
+    if (p) {
+      dlElapsed = p.elapsed_sec || 0
+      dlTotal = p.total_sec || dlTotal
+      dlPhase = p.phase || ''
+      // Update playhead to follow render position
+      if (p.elapsed_sec != null && p.status === 'rendering') {
+        currentTime = dlRenderStart + (p.elapsed_sec || 0)
+      }
+    }
+    if (r.outcome === 'continue') return
+    stopDlPoll()
+    dlRendering = false
+    if (r.outcome === 'complete') dlReady = true
+    else dlError = r.error
+    restoreVideoDefaults()
+  }
+
+  // Close only resets the panel; only a running render is cancelled on the
+  // server (a finished one stays downloadable).
   async function cancelDownload() {
-    if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null }
+    const wasRendering = dlRendering
+    stopDlPoll()
     dlRendering = false
     dlReady = false
     dlError = null
     hudMode = null
     restoreVideoDefaults()
-    try {
-      if (route) await cancelHudRender(route.local_id)
-    } catch { /* ignore */ }
+    if (wasRendering && route) {
+      try { await cancelHudRender(route.local_id) } catch { /* ignore */ }
+    }
   }
 
   async function saveNoteHandler() {
@@ -498,27 +511,46 @@
     if (route) await saveNote(route.local_id, noteText)
   }
 
+  // Bookmark edits are addressed by list index, so the local list is always
+  // replaced by the server's after a mutation, and one mutation runs at a time.
+  let bookmarkBusy = $state(false)
+  let bookmarkError = $state(null)
+
+  async function mutateBookmarks(request) {
+    const localId = route.local_id
+    bookmarkBusy = true
+    bookmarkError = null
+    try {
+      const res = await request(localId)
+      if (Array.isArray(res?.bookmarks)) metaBookmarks = res.bookmarks
+    } catch (e) {
+      bookmarkError = `Bookmark not saved: ${e.message}`
+      try { metaBookmarks = (await fetchRoute(localId)).bookmarks || [] } catch { /* keep list */ }
+    } finally {
+      bookmarkBusy = false
+    }
+  }
+
   function addBookmarkHandler() {
-    if (!route || !newBookmarkLabel.trim()) return
-    const bm = { time_sec: Math.round(currentTime * 10) / 10, label: newBookmarkLabel.trim() }
-    metaBookmarks = [...metaBookmarks, bm].sort((a, b) => a.time_sec - b.time_sec)
-    addBookmark(route.local_id, bm.time_sec, bm.label).catch(() => {})
+    if (!route || bookmarkBusy || !newBookmarkLabel.trim()) return
+    const timeSec = Math.round(currentTime * 10) / 10
+    const label = newBookmarkLabel.trim()
     newBookmarkLabel = ''
     addingBookmark = false
+    mutateBookmarks(id => addBookmark(id, timeSec, label))
   }
 
   function updateBookmarkHandler(index) {
-    if (!route || !editingBookmarkLabel.trim()) return
-    metaBookmarks[index] = { ...metaBookmarks[index], label: editingBookmarkLabel.trim() }
-    metaBookmarks = metaBookmarks
-    updateBookmark(route.local_id, index, editingBookmarkLabel.trim()).catch(() => {})
+    if (!route || bookmarkBusy || !editingBookmarkLabel.trim()) return
+    const label = editingBookmarkLabel.trim()
+    metaBookmarks[index] = { ...metaBookmarks[index], label }
     editingBookmarkIdx = -1
+    mutateBookmarks(id => updateBookmark(id, index, label))
   }
 
   function deleteBookmarkHandler(index) {
-    if (!route) return
-    metaBookmarks = metaBookmarks.filter((_, i) => i !== index)
-    deleteBookmark(route.local_id, index).catch(() => {})
+    if (!route || bookmarkBusy) return
+    mutateBookmarks(id => deleteBookmark(id, index))
   }
 
   let bookmarkExportBusy = $state(-1)  // index of bookmark being exported, -1 = none
@@ -549,12 +581,7 @@
         filename = match ? match[1] : 'screenshot.jpg'
       }
 
-      const blob = await res.blob()
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = filename
-      a.click()
-      URL.revokeObjectURL(a.href)
+      saveBlob(await res.blob(), filename)
     } catch (e) {
       console.error('Bookmark export failed:', e)
     } finally {
@@ -609,7 +636,7 @@
   // Load telemetry when dashboard tab first selected
   $effect(() => {
     if (activeTab === 'dashboard' && !dashStarted && route) {
-      loadDashProgressive()
+      untrack(loadDashProgressive)
     }
   })
 
@@ -618,23 +645,30 @@
     dashTotalSegs > 0 ? Math.min(Math.floor(currentTime / 60), dashTotalSegs - 1) : -1
   )
 
-  // Seek-ahead: when user seeks to an unloaded segment, prioritize it
+  // Seek-ahead: when user seeks to an unloaded segment, prioritize it.
+  // Untracked: loadDashSegment reads and writes dashLoadedSegs/dashLoadingCount,
+  // which would otherwise re-run this effect on every load or failure.
   $effect(() => {
     if (activeTab !== 'dashboard' || dashCurrentSeg < 0) return
-    if (!dashLoadedSegs.has(dashCurrentSeg)) {
-      loadDashSegment(dashCurrentSeg)
-    }
+    const seg = dashCurrentSeg
+    untrack(() => loadDashSegment(seg))
   })
 
+  // Segments whose fetch failed (e.g. 404: no logs). Not retried on this page
+  // visit, so they cannot be re-requested in a loop.
+  let dashFailedSegs = new Set()
+  let dashLoadToken = 0   // bumped on unmount; stops the progressive loader
+
   async function loadDashSegment(seg) {
-    if (dashLoadedSegs.has(seg)) return
+    if (dashLoadedSegs.has(seg) || dashFailedSegs.has(seg)) return
+    const token = dashLoadToken
     dashLoadedSegs = new Set([...dashLoadedSegs, seg])
     dashLoadingCount++
     try {
       const samples = await fetchDashboardTelemetry(route.local_id, String(seg))
-      dashSegData = { ...dashSegData, [seg]: samples }
+      if (token === dashLoadToken) dashSegData = { ...dashSegData, [seg]: samples }
     } catch (e) {
-      // Remove from loaded set so it can retry
+      dashFailedSegs.add(seg)
       const s = new Set(dashLoadedSegs); s.delete(seg)
       dashLoadedSegs = s
     } finally {
@@ -644,6 +678,7 @@
 
   async function loadDashProgressive() {
     if (!route) return
+    const token = dashLoadToken
     dashStarted = true
     dashError = null
     const maxSeg = route.maxqlog ?? 0
@@ -656,6 +691,7 @@
 
       // Then expand outward, 2 concurrent requests at a time
       for (let offset = 1; offset <= maxSeg; offset++) {
+        if (token !== dashLoadToken) return
         const promises = []
         if (startSeg + offset <= maxSeg) promises.push(loadDashSegment(startSeg + offset))
         if (startSeg - offset >= 0) promises.push(loadDashSegment(startSeg - offset))
@@ -758,6 +794,7 @@
       // stale pre-enrich URL 404s every segment (silently, since fetchEvents
       // swallows it), so events never cache and the route never enriches.
       route = await fetchRoute(route.local_id)
+      metaBookmarks = route.bookmarks || []
       // Re-fetch events (regenerates events.json from rlogs)
       enrichDone = 0
       enrichTotal = (route.maxqlog ?? 0) + 1
@@ -767,8 +804,10 @@
       })
       timelineEvents = buildTimelineEvents(raw, getRouteDurationMs(route))
       // Re-fetch route again to pick up metadata computed once events are
-      // cached (engagement %, addresses, enriched flag).
+      // cached (engagement %, addresses, enriched flag, drive bookmarks the
+      // server imports once events are cached).
       route = await fetchRoute(route.local_id)
+      metaBookmarks = route.bookmarks || []
       // Re-fetch coords too
       fetchAllCoords(route).then(c => coords = c).catch(() => {})
     } catch (e) {
@@ -787,16 +826,16 @@
   async function openDownload() {
     if (!route || dlDownloading) return
     dlDownloading = true
+    dlError = null
     try {
-      const res = await fetch(hudVideoUrl(route.local_id) + `?t=${Date.now()}`)
-      const blob = await res.blob()
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = `${route.fullname.split('/').pop()}_hud.mp4`
-      a.click()
-      URL.revokeObjectURL(a.href)
+      const res = await fetch(hudVideoUrl(route.local_id, dlRenderStart, dlRenderEnd))
+      if (!res.ok) {
+        dlError = (await responseError(res, 'Download failed')).message
+        return
+      }
+      saveBlob(await res.blob(), `${route.fullname.split('/').pop()}_hud.mp4`)
     } catch (e) {
-      console.error('Download failed:', e)
+      dlError = `Download failed: ${e.message}`
     } finally {
       dlDownloading = false
     }
@@ -884,7 +923,6 @@
             useMjpeg={hevcSupported === false && !hdSource}
             {hudFrames}
             {showHud}
-            {selectionStart}
             {selectionEnd}
             bind:currentTime
             bind:duration
@@ -892,9 +930,9 @@
             onTimeUpdate={handleTimeUpdate}
             onPlay={handlePlay}
             onPause={handlePause}
-            onHudToggle={!enriching ? toggleHudOverlay : undefined}
-            onHudDownload={!enriching && !hudMode ? handleHudDownload : undefined}
-            onClip={!enriching && !hudMode ? openClipFromSelection : undefined}
+            onHudToggle={!enriching && !isOnroad ? toggleHudOverlay : undefined}
+            onHudDownload={!enriching && !hudMode && !isOnroad ? handleHudDownload : undefined}
+            onClip={!enriching && !hudMode && !isOnroad ? openClipFromSelection : undefined}
             onHevcFailed={() => { hevcSupported = false; hdSource = null }}
           />
           {#if isFullscreen && !enriching}
@@ -919,13 +957,16 @@
                   {screenshotBusy}
                   {hdSource}
                   {sources}
+                  {playbackRate}
                 />
               {/if}
             </div>
           {/if}
         </div>
 
-        {#if !isFullscreen && !enriching && !hudMode}
+        {#if !isFullscreen && isOnroad}
+          <p class="text-xs text-surface-400 text-center">HUD overlay, HUD download and clips are unavailable while driving.</p>
+        {:else if !isFullscreen && !enriching && !hudMode}
           <!-- Phones: the player's hover overlay (and its Clip button) is hidden under 640 px -->
           <button
             class="sm:hidden w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-surface-800 border border-surface-700 text-sm text-surface-100 active:bg-surface-700"
@@ -958,8 +999,8 @@
                   ~{dlEstimatedMB} MB · ~{Math.ceil(dlEstimatedRenderSec / 60)} min render
                 </span>
                 <div class="flex items-center gap-2">
-                  <button class="btn-sm bg-engage-green text-black font-medium px-3 py-1 rounded text-xs"
-                    onclick={startDownload}>Start</button>
+                  <button class="btn-sm bg-engage-green text-black font-medium px-3 py-1 rounded text-xs disabled:opacity-50 disabled:cursor-not-allowed"
+                    onclick={startDownload} disabled={isOnroad}>Start</button>
                   <button class="btn-sm bg-surface-700 text-surface-300 px-3 py-1 rounded text-xs"
                     onclick={cancelDownload}>Close</button>
                 </div>
@@ -969,10 +1010,7 @@
                 <div class="flex items-center gap-2">
                   {#if dlPhase === 'recording'}
                     <span class="dl-rec-dot"></span>
-                    <span class="text-xs text-surface-300">Recording {Math.round(dlElapsed)}s / {Math.round(dlTotal)}s{dlRemainingSec > 0 ? ` · ~${formatRemaining(dlRemainingSec)}` : ''}</span>
-                  {:else if dlPhase === 'concatenating' || dlPhase === 'post-processing'}
-                    <span class="dl-spinner"></span>
-                    <span class="text-xs text-surface-300">Post-processing {Math.round(dlPostElapsed)}s / {Math.round(dlPostTotal || dlTotal)}s</span>
+                    <span class="text-xs text-surface-300">Recording {Math.round(dlElapsed)}s / {Math.round(dlTotal)}s</span>
                   {:else}
                     <span class="dl-spinner"></span>
                     <span class="text-xs text-surface-300">Preparing{dlPhase ? ` · ${dlPhase}` : '...'}</span>
@@ -984,7 +1022,7 @@
             {:else if dlReady}
               <div class="flex items-center justify-end gap-2 h-8 px-2">
                 <button class="btn-sm bg-engage-green text-black font-medium px-3 py-1 rounded text-xs disabled:opacity-50 disabled:cursor-not-allowed"
-                  onclick={openDownload} disabled={dlDownloading}>
+                  onclick={openDownload} disabled={dlDownloading || isOnroad}>
                   {#if dlDownloading}Downloading...{:else}Download MP4{/if}
                 </button>
                 <button class="btn-sm bg-surface-700 text-surface-300 px-3 py-1 rounded text-xs"
@@ -1014,6 +1052,7 @@
               {screenshotBusy}
               {hdSource}
               {sources}
+              {playbackRate}
             />
           {/if}
         {/if}
@@ -1280,6 +1319,10 @@
                   {/if}
                 </div>
 
+                {#if bookmarkError}
+                  <p class="text-xs text-red-400 mb-2">{bookmarkError}</p>
+                {/if}
+
                 {#if addingBookmark}
                   {@const captureSec = currentTime}
                   {@const capMm = Math.floor(captureSec / 60)}
@@ -1337,6 +1380,7 @@
                             onclick={() => { editingBookmarkIdx = i; editingBookmarkLabel = bm.label }}
                           >{bm.label}</button>
                         {/if}
+                        {#if !isOnroad}
                         <button
                           class="shrink-0 text-surface-500/40 hover:text-surface-200 opacity-0 group-hover:opacity-100 [@media(hover:none)]:opacity-100 [@media(hover:none)]:text-surface-300 transition-opacity cursor-pointer p-1"
                           title="Clip 30 s around this bookmark"
@@ -1349,6 +1393,7 @@
                             <line x1="2" y1="12" x2="22" y2="12"/>
                           </svg>
                         </button>
+                        {/if}
                         <button
                           class="shrink-0 text-surface-500/40 hover:text-surface-200 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer p-1 {bookmarkExportBusy === i ? 'animate-pulse' : ''}"
                           title="Export HD frame with EXIF"
@@ -1363,6 +1408,7 @@
                           class="shrink-0 text-red-500/40 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer p-1"
                           title="Delete bookmark"
                           onclick={() => deleteBookmarkHandler(i)}
+                          disabled={bookmarkBusy}
                         >
                           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4">
                             <path fill-rule="evenodd" d="M8.75 1A2.75 2.75 0 006 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 10.23 1.482l.149-.022.841 10.518A2.75 2.75 0 007.596 19h4.807a2.75 2.75 0 002.742-2.53l.841-10.52.149.023a.75.75 0 00.23-1.482A41.03 41.03 0 0014 4.193V3.75A2.75 2.75 0 0011.25 1h-2.5zM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4zM8.58 7.72a.75.75 0 00-1.5.06l.3 7.5a.75.75 0 101.5-.06l-.3-7.5zm4.34.06a.75.75 0 10-1.5-.06l-.3 7.5a.75.75 0 101.5.06l.3-7.5z" clip-rule="evenodd" />
@@ -1441,9 +1487,6 @@
     background: rgba(0,0,0,0.8);
     border-radius: 8px;
     z-index: 10;
-  }
-  .hud-corners {
-    border-radius: 4.22% / 8.44%;
   }
   .recording-border-static {
     border: 2px solid #ef4444;

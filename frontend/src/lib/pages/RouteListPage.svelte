@@ -1,8 +1,9 @@
 <script>
   import { onMount } from 'svelte'
-  import { dongleId, storageInfo } from '../stores.js'
+  import { dongleId } from '../stores.js'
   import { fetchRoutes, fetchStorage, fetchHealth, scanRoute } from '../api.js'
   import { formatBytes } from '../format.js'
+  import { EPOCH, todayStr, daysAgo, monthsAgo, gpsBounds } from '../route-dates.js'
   import RouteCard from '../components/RouteCard.svelte'
 
   let routes = $state([])
@@ -21,6 +22,8 @@
   // range themselves — an explicit range is never auto-widened.
   let rung = $state(0)
   let datesTouched = $state(false)
+  // Whether the user picked the "to" date; until then it means "unbounded".
+  let toPicked = false
 
   // Bumped on every tab/date change so a late in-flight fetch can be discarded
   // instead of appending stale rows onto the freshly reset list.
@@ -37,23 +40,6 @@
     { id: 'all', label: 'Stored' },
     { id: 'recycled', label: 'Recycled' },
   ]
-
-  function todayStr() {
-    return new Date().toISOString().slice(0, 10)
-  }
-  function daysAgo(n) {
-    const d = new Date()
-    d.setDate(d.getDate() - n)
-    return d.toISOString().slice(0, 10)
-  }
-  function monthsAgo(n) {
-    const d = new Date()
-    d.setMonth(d.getMonth() - n)
-    return d.toISOString().slice(0, 10)
-  }
-
-  // Effectively unbounded — predates any comma 3 footage.
-  const EPOCH = '2020-01-01'
 
   // Widening ladder of `from` bounds per tab. Rung 0 is the tab's opening
   // window; when infinite scroll runs that window dry we step to the next rung
@@ -76,6 +62,7 @@
     const def = TAB_DEFAULTS[tabId]
     dateFrom = def.from()
     dateTo = def.to()
+    toPicked = false
   }
 
   // Set initial defaults for recent tab
@@ -93,21 +80,10 @@
     }
   }
 
-  function dateToEpoch(dateStr, endOfDay = false) {
-    if (!dateStr) return null
-    const d = new Date(dateStr + (endOfDay ? 'T23:59:59' : 'T00:00:00'))
-    return d.getTime() / 1000
-  }
-
   // Over-fetch by one row so we can tell whether more rows exist without a
   // second request or a response-shape change.
   function listOpts(offset) {
-    const opts = { limit: CHUNK_SIZE + 1, offset, filter: activeTab }
-    const afterGps = dateToEpoch(dateFrom)
-    const beforeGps = dateToEpoch(dateTo, true)
-    if (afterGps) opts.afterGps = afterGps
-    if (beforeGps) opts.beforeGps = beforeGps
-    return opts
+    return { limit: CHUNK_SIZE + 1, offset, filter: activeTab, ...gpsBounds(dateFrom, dateTo, { toPicked }) }
   }
 
   async function loadRoutes(id) {
@@ -126,7 +102,6 @@
       nextOffset = routes.length
       storage = st
       health = hl
-      storageInfo.set(st)
       loading = false
       if (activeTab === 'recent' || activeTab === 'all') {
         scanPendingRoutes(routes)
@@ -360,7 +335,7 @@
       <input
         type="date"
         bind:value={dateTo}
-        onchange={onDateChange}
+        onchange={() => { toPicked = true; onDateChange() }}
         class="date-input bg-surface-800 border border-surface-600 rounded px-1.5 py-1 text-surface-400 text-xs"
       />
       {#if datesModified}

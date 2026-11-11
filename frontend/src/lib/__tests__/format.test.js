@@ -2,13 +2,11 @@ import { describe, it, expect } from 'vitest'
 import {
   formatDistance,
   formatDuration,
-  formatDurationMs,
   getRouteDurationMs,
   formatDate,
   formatTime,
   formatVideoTime,
   formatBytes,
-  storageLevel,
 } from '../format.js'
 
 // ── formatDistance ──────────────────────────────────────────
@@ -52,15 +50,6 @@ describe('formatDuration', () => {
 
   it('0 returns 0m', () => {
     expect(formatDuration(0)).toBe('0m')
-  })
-})
-
-// ── formatDurationMs ───────────────────────────────────────
-
-describe('formatDurationMs', () => {
-  it('delegates to formatDuration', () => {
-    // 2700000ms = 45 minutes
-    expect(formatDurationMs(2700000)).toBe('45m')
   })
 })
 
@@ -177,24 +166,5 @@ describe('formatBytes', () => {
   it('GB', () => {
     const gb = 2.5 * 1024 * 1024 * 1024
     expect(formatBytes(gb)).toBe('2.5 GB')
-  })
-})
-
-// ── storageLevel ───────────────────────────────────────────
-
-describe('storageLevel', () => {
-  it('critical below 10', () => {
-    expect(storageLevel(5)).toBe('critical')
-    expect(storageLevel(9.9)).toBe('critical')
-  })
-
-  it('warning at 10-24', () => {
-    expect(storageLevel(10)).toBe('warning')
-    expect(storageLevel(24.9)).toBe('warning')
-  })
-
-  it('ok at 25+', () => {
-    expect(storageLevel(25)).toBe('ok')
-    expect(storageLevel(80)).toBe('ok')
   })
 })

@@ -4,23 +4,32 @@
 /** Route identifier for API URLs — local_id is the canonical key (e.g. "00000123--ecd17bc154") */
 const routeId = (name) => name
 
+/**
+ * Build the Error for a non-OK response: the backend's JSON `error` string when
+ * the body carries one, else `name: status`. `status` and the parsed `body`
+ * (or null) are kept on the error.
+ */
+export async function responseError(res, name) {
+  let body = null
+  try { body = await res.json() } catch {}
+  const msg = typeof body?.error === 'string' && body.error ? body.error : `${name}: ${res.status}`
+  const err = new Error(msg)
+  err.status = res.status
+  err.body = body
+  return err
+}
+
 // ── Device & auth ───────────────────────────────────────────
 
 export async function fetchDevices() {
   const res = await fetch('/v1/me/devices/')
-  if (!res.ok) throw new Error(`fetchDevices: ${res.status}`)
-  return res.json()
-}
-
-export async function fetchDeviceStats(dongleId) {
-  const res = await fetch(`/v1.1/devices/${dongleId}/stats`)
-  if (!res.ok) throw new Error(`fetchDeviceStats: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchDevices')
   return res.json()
 }
 
 export async function fetchStorage() {
   const res = await fetch('/v1/storage')
-  if (!res.ok) throw new Error(`fetchStorage: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchStorage')
   return res.json()
 }
 
@@ -40,37 +49,31 @@ export async function fetchRoutes(dongleId, { limit = 5, offset, beforeCounter, 
   if (afterGps != null) url += `&after_gps=${afterGps}`
   if (beforeGps != null) url += `&before_gps=${beforeGps}`
   const res = await fetch(url)
-  if (!res.ok) throw new Error(`fetchRoutes: ${res.status}`)
-  return res.json()
-}
-
-export async function fetchPreservedRoutes(dongleId) {
-  const res = await fetch(`/v1/devices/${dongleId}/routes/preserved`)
-  if (!res.ok) throw new Error(`fetchPreservedRoutes: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchRoutes')
   return res.json()
 }
 
 export async function fetchRoute(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/`)
-  if (!res.ok) throw new Error(`fetchRoute: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchRoute')
   return res.json()
 }
 
 export async function fetchRouteFiles(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/files`)
-  if (!res.ok) throw new Error(`fetchRouteFiles: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchRouteFiles')
   return res.json()
 }
 
 export async function enrichRoute(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/enrich`, { method: 'POST' })
-  if (!res.ok) throw new Error(`enrichRoute: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'enrichRoute')
   return res.json()
 }
 
 export async function scanRoute(localId) {
   const res = await fetch(`/v1/route/${localId}/scan`, { method: 'POST' })
-  if (!res.ok) throw new Error(`scanRoute: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'scanRoute')
   return res.json()
 }
 
@@ -78,19 +81,19 @@ export async function scanRoute(localId) {
 
 export async function preserveRoute(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/preserve`, { method: 'POST' })
-  if (!res.ok) throw new Error(`preserveRoute: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'preserveRoute')
   return res.json()
 }
 
 export async function unpreserveRoute(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/preserve`, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`unpreserveRoute: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'unpreserveRoute')
   return res.json()
 }
 
 export async function deleteRoute(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/`, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`deleteRoute: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'deleteRoute')
   return res.json()
 }
 
@@ -100,7 +103,7 @@ export async function saveNote(routeName, note) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ note }),
   })
-  if (!res.ok) throw new Error(`saveNote: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'saveNote')
   return res.json()
 }
 
@@ -110,7 +113,7 @@ export async function addBookmark(routeName, timeSec, label) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ time_sec: timeSec, label }),
   })
-  if (!res.ok) throw new Error(`addBookmark: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'addBookmark')
   return res.json()
 }
 
@@ -120,13 +123,13 @@ export async function updateBookmark(routeName, index, label) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ label }),
   })
-  if (!res.ok) throw new Error(`updateBookmark: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'updateBookmark')
   return res.json()
 }
 
 export async function deleteBookmark(routeName, index) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/bookmark/${index}`, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`deleteBookmark: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'deleteBookmark')
   return res.json()
 }
 
@@ -136,13 +139,8 @@ export async function takeScreenshot(routeName, timeSec, camera = 'fcamera') {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ time: timeSec, camera }),
   })
-  if (!res.ok) throw new Error(`screenshot: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'screenshot')
   return res  // Raw response for blob download
-}
-
-/** Build GET URL for a fcamera frame at the given time (opens as JPEG in browser) */
-export function frameUrl(routeName, timeSec) {
-  return `/v1/route/${routeId(routeName)}/frame?t=${timeSec.toFixed(2)}`
 }
 
 /** Build URL for HD camera MP4 (HEVC muxed to container) for a specific segment */
@@ -155,10 +153,11 @@ export function mjpegUrl(routeName, t = 0, fps = 20, q = 5) {
   return `/v1/route/${routeId(routeName)}/mjpeg?t=${t}&fps=${fps}&q=${q}`
 }
 
-/** Fetch pre-projected HUD overlay data (model + telemetry) for a time range */
+/** Fetch pre-projected HUD overlay data (model + telemetry) for a time range.
+ *  Throws on non-OK (e.g. 409 while driving) so callers don't cache "no frames". */
 export async function fetchHudData(routeName, start = 0, end = 60) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/hud_data?start=${start}&end=${end}`)
-  if (!res.ok) return []
+  if (!res.ok) throw await responseError(res, 'fetchHudData')
   return res.json()
 }
 
@@ -176,45 +175,45 @@ export function downloadUrl(routeName, fileTypes = ['rlog'], segments = null) {
  * @param {string} routeName
  * @param {number} start - start time in seconds
  * @param {number} end - end time in seconds
- * @param {object} params - render params {speed, scale, fps}
  */
-export async function prerenderHud(routeName, start, end, params = {}) {
+export async function prerenderHud(routeName, start, end) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/hud/prerender`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ start, end, ...params }),
+    body: JSON.stringify({ start, end }),
   })
-  if (!res.ok) throw new Error(`prerenderHud: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'prerenderHud')
   return res.json()
 }
 
 export async function cancelHudRender(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/hud/cancel`, { method: 'POST' })
-  if (!res.ok) throw new Error(`cancelHudRender: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'cancelHudRender')
   return res.json()
 }
 
 export async function hudProgress(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/hud/progress`)
-  if (!res.ok) throw new Error(`hudProgress: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'hudProgress')
   return res.json()
 }
 
-export function hudVideoUrl(routeName) {
-  return `/v1/route/${routeId(routeName)}/hud/video`
+/** URL of the rendered HUD video for exactly the [start, end] range (seconds) */
+export function hudVideoUrl(routeName, start, end) {
+  return `/v1/route/${routeId(routeName)}/hud/video?start=${start}&end=${end}`
 }
 
 /** Per-frame wall-clock capture times (epoch seconds) for a segment's fcamera */
 export async function fetchFrameTimes(routeName, segment) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/frame_times/${segment}`)
-  if (!res.ok) throw new Error(`fetchFrameTimes: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchFrameTimes')
   return res.json()
 }
 
 // ── Connectdata URL builders ────────────────────────────────
 
 /** Build /connectdata/... URL for media files */
-export function connectdataUrl(route, segment, filename) {
+function connectdataUrl(route, segment, filename) {
   if (route.url) {
     try {
       const u = new URL(route.url)
@@ -227,11 +226,6 @@ export function connectdataUrl(route, segment, filename) {
   return `/connectdata/${dongle}/${date}/${segment}/${filename}`
 }
 
-/** Build HUD frame URL */
-export function hudUrl(route, segment, offsetMs) {
-  return connectdataUrl(route, segment, `hud?t=${Math.round(offsetMs)}`)
-}
-
 /** Sprite thumbnail URL for a segment, optionally at a specific second */
 export function spriteUrl(route, segment, timeSec) {
   const url = connectdataUrl(route, segment, 'sprite.jpg')
@@ -240,7 +234,7 @@ export function spriteUrl(route, segment, timeSec) {
 
 // ── Derived data (coords, events) ───────────────────────────
 
-export async function fetchCoords(route, segment) {
+async function fetchCoords(route, segment) {
   const url = connectdataUrl(route, segment, 'coords.json')
   const res = await fetch(url)
   if (!res.ok) return []
@@ -265,17 +259,6 @@ export async function fetchAllCoords(route) {
   return results.flat()
 }
 
-/** Fetch events for all segments in parallel */
-export async function fetchAllEvents(route) {
-  const count = (route.maxqlog ?? 0) + 1
-  const results = await Promise.all(
-    Array.from({ length: count }, (_, i) =>
-      fetchEvents(route, i).catch(() => [])
-    )
-  )
-  return results.flat()
-}
-
 /** Fetch events for all segments with progress callback */
 export async function fetchAllEventsWithProgress(route, onProgress) {
   const count = (route.maxqlog ?? 0) + 1
@@ -295,25 +278,10 @@ export async function fetchAllEventsWithProgress(route, onProgress) {
 
 // ── Signal browser ───────────────────────────────────────────
 
-export async function fetchSignalCatalog(routeName, segments = null) {
-  let url = `/v1/route/${routeId(routeName)}/signals/catalog`
-  if (segments) url += `?segments=${segments}`
-  const res = await fetch(url)
-  if (!res.ok) throw new Error(`fetchSignalCatalog: ${res.status}`)
-  return res.json()
-}
-
-export async function fetchSignalData(routeName, msgType, segments) {
-  const url = `/v1/route/${routeId(routeName)}/signals/data/${msgType}/${segments}`
-  const res = await fetch(url)
-  if (!res.ok) throw new Error(`fetchSignalData: ${res.status}`)
-  return res.json()
-}
-
 export async function fetchSignalAll(routeName, segments) {
   const url = `/v1/route/${routeId(routeName)}/signals/all/${segments}`
   const res = await fetch(url)
-  if (!res.ok) throw new Error(`fetchSignalAll: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchSignalAll')
   return res.json()
 }
 
@@ -321,7 +289,7 @@ export async function fetchSignalAll(routeName, segments) {
 
 export async function fetchDashboardTelemetry(routeName, segments) {
   const res = await fetch(`/v1/dashboard/telemetry/${routeId(routeName)}/${segments}`)
-  if (!res.ok) throw new Error(`fetchDashboardTelemetry: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchDashboardTelemetry')
   return res.json()
 }
 
@@ -329,25 +297,25 @@ export async function fetchDashboardTelemetry(routeName, segments) {
 
 export async function fetchSoftware() {
   const res = await fetch('/v1/software')
-  if (!res.ok) throw new Error(`fetchSoftware: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchSoftware')
   return res.json()
 }
 
 export async function softwareCheck() {
   const res = await fetch('/v1/software/check', { method: 'POST' })
-  if (!res.ok) throw new Error(`softwareCheck: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'softwareCheck')
   return res.json()
 }
 
 export async function softwareDownload() {
   const res = await fetch('/v1/software/download', { method: 'POST' })
-  if (!res.ok) throw new Error(`softwareDownload: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'softwareDownload')
   return res.json()
 }
 
 export async function softwareInstall() {
   const res = await fetch('/v1/software/install', { method: 'POST' })
-  if (!res.ok) throw new Error(`softwareInstall: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'softwareInstall')
   return res.json()
 }
 
@@ -357,19 +325,13 @@ export async function softwareBranch(branch) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ branch }),
   })
-  if (!res.ok) throw new Error(`softwareBranch: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'softwareBranch')
   return res.json()
 }
 
 export async function softwareUninstall() {
   const res = await fetch('/v1/software/uninstall', { method: 'POST' })
-  if (!res.ok) throw new Error(`softwareUninstall: ${res.status}`)
-  return res.json()
-}
-
-export async function softwarePreparePlugins() {
-  const res = await fetch('/v1/software/prepare-plugins', { method: 'POST' })
-  if (!res.ok) throw new Error(`softwarePreparePlugins: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'softwareUninstall')
   return res.json()
 }
 
@@ -377,7 +339,7 @@ export async function softwarePreparePlugins() {
 
 export async function fetchLateralDelay() {
   const res = await fetch('/v1/lateral-delay')
-  if (!res.ok) throw new Error(`fetchLateralDelay: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchLateralDelay')
   return res.json()
 }
 
@@ -385,19 +347,19 @@ export async function fetchLateralDelay() {
 
 export async function fetchDeviceInfo() {
   const res = await fetch('/v1/device')
-  if (!res.ok) throw new Error(`fetchDeviceInfo: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchDeviceInfo')
   return res.json()
 }
 
 export async function deviceReboot() {
   const res = await fetch('/v1/device/reboot', { method: 'POST' })
-  if (!res.ok) throw new Error(`deviceReboot: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'deviceReboot')
   return res.json()
 }
 
 export async function devicePoweroff() {
   const res = await fetch('/v1/device/poweroff', { method: 'POST' })
-  if (!res.ok) throw new Error(`devicePoweroff: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'devicePoweroff')
   return res.json()
 }
 
@@ -407,7 +369,7 @@ export async function deviceSetLanguage(language) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ language }),
   })
-  if (!res.ok) throw new Error(`deviceSetLanguage: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'deviceSetLanguage')
   return res.json()
 }
 
@@ -415,7 +377,7 @@ export async function deviceSetLanguage(language) {
 
 export async function fetchToggles() {
   const res = await fetch('/v1/toggles')
-  if (!res.ok) throw new Error(`fetchToggles: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchToggles')
   return res.json()
 }
 
@@ -425,7 +387,7 @@ export async function setToggle(key, value) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ key, value }),
   })
-  if (!res.ok) throw new Error(`setToggle: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'setToggle')
   return res.json()
 }
 
@@ -433,7 +395,7 @@ export async function setToggle(key, value) {
 
 export async function fetchSshKeys() {
   const res = await fetch('/v1/ssh-keys')
-  if (!res.ok) throw new Error(`fetchSshKeys: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchSshKeys')
   return res.json()
 }
 
@@ -450,7 +412,7 @@ export async function setSshKeys(username) {
 
 export async function removeSshKeys() {
   const res = await fetch('/v1/ssh-keys', { method: 'DELETE' })
-  if (!res.ok) throw new Error(`removeSshKeys: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'removeSshKeys')
   return res.json()
 }
 
@@ -467,7 +429,7 @@ export async function fetchIsOnroad() {
 
 export async function fetchParams() {
   const res = await fetch('/v1/params')
-  if (!res.ok) throw new Error(`fetchParams: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchParams')
   return res.json()
 }
 
@@ -477,7 +439,7 @@ export async function setParam(key, value) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ key, value }),
   })
-  if (!res.ok) throw new Error(`setParam: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'setParam')
   return res.json()
 }
 
@@ -485,13 +447,13 @@ export async function setParam(key, value) {
 
 export async function fetchModels() {
   const res = await fetch('/v1/models')
-  if (!res.ok) throw new Error(`fetchModels: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchModels')
   return res.json()
 }
 
 export async function fetchModelsActive() {
   const res = await fetch('/v1/models/active')
-  if (!res.ok) throw new Error(`fetchModelsActive: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchModelsActive')
   return res.json()
 }
 
@@ -501,13 +463,13 @@ export async function swapModel(type, modelId) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ type, model_id: modelId }),
   })
-  if (!res.ok) throw new Error(`swapModel: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'swapModel')
   return res.json()
 }
 
 export async function checkModelUpdates() {
   const res = await fetch('/v1/models/check-updates', { method: 'POST' })
-  if (!res.ok) throw new Error(`checkModelUpdates: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'checkModelUpdates')
   return res.json()
 }
 
@@ -517,7 +479,7 @@ export async function downloadModel(type, modelId) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ type, model_id: modelId }),
   })
-  if (!res.ok) throw new Error(`downloadModel: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'downloadModel')
   return res.json()
 }
 
@@ -525,7 +487,7 @@ export async function downloadModel(type, modelId) {
 
 export async function fetchTileList() {
   const res = await fetch('/v1/mapd/tiles')
-  if (!res.ok) throw new Error(`fetchTileList: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchTileList')
   return res.json()
 }
 
@@ -535,25 +497,25 @@ export async function startTileDownload(tiles) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tiles }),
   })
-  if (!res.ok) throw new Error(`startTileDownload: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'startTileDownload')
   return res.json()
 }
 
 export async function fetchTileProgress() {
   const res = await fetch('/v1/mapd/tiles/progress')
-  if (!res.ok) throw new Error(`fetchTileProgress: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchTileProgress')
   return res.json()
 }
 
 export async function cancelTileDownload() {
   const res = await fetch('/v1/mapd/tiles/cancel', { method: 'POST' })
-  if (!res.ok) throw new Error(`cancelTileDownload: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'cancelTileDownload')
   return res.json()
 }
 
 export async function deleteTile(lat, lon) {
   const res = await fetch(`/v1/mapd/tiles/${lat}/${lon}`, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`deleteTile: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'deleteTile')
   return res.json()
 }
 
@@ -561,7 +523,7 @@ export async function deleteTile(lat, lon) {
 
 export async function fetchScreenshots() {
   const res = await fetch('/v1/screenshots')
-  if (!res.ok) throw new Error(`fetchScreenshots: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchScreenshots')
   return res.json()
 }
 
@@ -571,13 +533,13 @@ export function screenshotUrl(filename) {
 
 export async function deleteScreenshot(filename) {
   const res = await fetch(`/v1/screenshots/${encodeURIComponent(filename)}`, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`deleteScreenshot: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'deleteScreenshot')
   return res.json()
 }
 
 export async function fetchScreenshotByTime(epoch) {
   const res = await fetch(`/v1/screenshots/at/${epoch.toFixed(3)}`)
-  if (!res.ok) throw new Error(`fetchScreenshotByTime: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchScreenshotByTime')
   return res  // raw Response for blob download
 }
 
@@ -606,13 +568,13 @@ export async function createClip(routeName, { startSec, endSec, cameras, bitrate
 
 export async function fetchRouteClips(routeName) {
   const res = await fetch(`/v1/route/${routeId(routeName)}/clips`)
-  if (!res.ok) throw new Error(`fetchRouteClips: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchRouteClips')
   return res.json()
 }
 
 export async function fetchClips() {
   const res = await fetch('/v1/clips')
-  if (!res.ok) throw new Error(`fetchClips: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchClips')
   return res.json()
 }
 
@@ -622,7 +584,7 @@ export function clipUrl(filename) {
 
 export async function deleteClip(filename) {
   const res = await fetch(`/v1/clips/${encodeURIComponent(filename)}`, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`deleteClip: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'deleteClip')
   return res.json()
 }
 
@@ -630,13 +592,13 @@ export async function deleteClip(filename) {
 
 export async function fetchPlugins() {
   const res = await fetch('/v1/plugins')
-  if (!res.ok) throw new Error(`fetchPlugins: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchPlugins')
   return res.json()
 }
 
 export async function togglePlugin(pluginId) {
   const res = await fetch(`/v1/plugins/${pluginId}/toggle`, { method: 'POST' })
-  if (!res.ok) throw new Error(`togglePlugin: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'togglePlugin')
   return res.json()
 }
 
@@ -646,13 +608,13 @@ export async function setPluginParam(pluginId, key, value) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ key, value }),
   })
-  if (!res.ok) throw new Error(`setPluginParam: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'setPluginParam')
   return res.json()
 }
 
 export async function fetchPluginRepo() {
   const res = await fetch('/v1/plugins/repo')
-  if (!res.ok) throw new Error(`fetchPluginRepo: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchPluginRepo')
   return res.json()
 }
 
@@ -662,7 +624,7 @@ export async function setPluginRepo(url) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
   })
-  if (!res.ok) throw new Error(`setPluginRepo: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'setPluginRepo')
   return res.json()
 }
 
@@ -679,13 +641,13 @@ export async function installPluginRepo() {
 
 export async function fetchUpdates() {
   const res = await fetch('/v1/updates/check')
-  if (!res.ok) throw new Error(`fetchUpdates: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'fetchUpdates')
   return res.json()
 }
 
 export async function applyUpdates() {
   const res = await fetch('/v1/updates/apply', { method: 'POST' })
-  if (!res.ok) throw new Error(`applyUpdates: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'applyUpdates')
   return res.json()
 }
 
@@ -693,12 +655,12 @@ export async function applyUpdates() {
 
 export async function mapdCheckUpdate() {
   const res = await fetch('/v1/mapd/check-update', { method: 'POST' })
-  if (!res.ok) throw new Error(`mapdCheckUpdate: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'mapdCheckUpdate')
   return res.json()
 }
 
 export async function mapdUpdate() {
   const res = await fetch('/v1/mapd/update', { method: 'POST' })
-  if (!res.ok) throw new Error(`mapdUpdate: ${res.status}`)
+  if (!res.ok) throw await responseError(res, 'mapdUpdate')
   return res.json()
 }

@@ -29,13 +29,19 @@ function transformLon(x, y) {
   return ret
 }
 
+/** Standard GCJ-02 bounding box: no obfuscation applies outside China. */
+function outOfChina(lat, lng) {
+  return lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271
+}
+
 /**
- * Convert WGS-84 to GCJ-02.
+ * Convert WGS-84 to GCJ-02 (identity outside China).
  * @param {number} lat - WGS-84 latitude
  * @param {number} lng - WGS-84 longitude
  * @returns {[number, number]} [gcj_lat, gcj_lng]
  */
 export function wgs84ToGcj02(lat, lng) {
+  if (outOfChina(lat, lng)) return [lat, lng]
   let dLat = transformLat(lng - 105.0, lat - 35.0)
   let dLng = transformLon(lng - 105.0, lat - 35.0)
   const radLat = lat / 180.0 * PI

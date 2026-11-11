@@ -1,5 +1,6 @@
 <script>
   import { isMetric } from '../stores.js'
+  import { findHudFrame } from '../playback-logic.js'
 
   /**
    * Canvas-based HUD overlay for recorded routes.
@@ -10,33 +11,16 @@
    *   frames     — array of {t, vEgo, sdEnabled, model: {laneLines, path, lead, ...}}
    *   currentTime — current playback time (seconds)
    *   visible    — show/hide overlay
-   *   timeOffset — seconds to add to currentTime for frame lookup (compensate pipeline latency)
    */
 
   let {
     frames = [],
     currentTime = 0,
     visible = false,
-    timeOffset = 0,
   } = $props()
 
   let canvasEl = $state(null)
   let animFrame = null
-  let lastFrame = null  // persist last valid frame to avoid blinks
-
-  // Binary search for closest frame at or before currentTime
-  function findFrame(t) {
-    if (!frames.length) return lastFrame
-    let lo = 0, hi = frames.length - 1
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1
-      if (frames[mid].t <= t) lo = mid
-      else hi = mid - 1
-    }
-    const found = frames[lo].t <= t ? frames[lo] : null
-    if (found) lastFrame = found
-    return lastFrame
-  }
 
   // ── Drawing functions (from DrivingPage — stock UI algorithm) ──
 
@@ -478,12 +462,18 @@
     }
     // Only re-render when time changes enough (avoid redundant draws)
     if (Math.abs(currentTime - lastRenderedTime) > 0.05) {
-      const frame = findFrame(currentTime + timeOffset)
+      const frame = findHudFrame(frames, currentTime)
       renderFrame(frame)
       lastRenderedTime = currentTime
     }
     animFrame = requestAnimationFrame(tick)
   }
+
+  // Newly loaded frames must be drawn even while paused
+  $effect(() => {
+    frames
+    lastRenderedTime = -1
+  })
 
   // Resize canvas to match container
   function resizeCanvas() {
@@ -503,7 +493,10 @@
     if (visible && canvasEl) {
       resizeCanvas()
       window.addEventListener('resize', resizeCanvas)
-      if (!animFrame) tick()
+      // Started on the next frame, not called here: tick() reads currentTime,
+      // frames and $isMetric, which would make this effect re-run (and
+      // reallocate the canvas) on every time update.
+      if (!animFrame) animFrame = requestAnimationFrame(tick)
       return () => {
         window.removeEventListener('resize', resizeCanvas)
         if (animFrame) { cancelAnimationFrame(animFrame); animFrame = null }

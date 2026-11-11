@@ -17,7 +17,7 @@
   const isRecycled = $derived(!!route.recycled_reason)
 
   const RECYCLE_TTL_DAYS = 7
-  const daysLeft = $derived(() => {
+  const daysLeft = $derived.by(() => {
     if (!route.hidden_at) return null
     const elapsed = (Date.now() / 1000 - route.hidden_at) / 86400
     return Math.max(0, Math.ceil(RECYCLE_TTL_DAYS - elapsed))
@@ -25,7 +25,7 @@
 
   const FILMSTRIP_COUNT = 8
   const totalSegs = $derived(route.maxqlog != null ? route.maxqlog + 1 : 0)
-  const filmstripSlots = $derived(() => {
+  const filmstripSlots = $derived.by(() => {
     if (!hasEnrichedData || !route.url || totalSegs <= 0) return []
     const dur = totalSegs * 60
     const step = dur / FILMSTRIP_COUNT
@@ -69,8 +69,8 @@
         {/if}
         {#if route.recycled_reason === 'deleted'}
           <span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-500/20 text-red-400">Deleted</span>
-          {#if daysLeft() != null}
-            <span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-600/50 text-surface-400">{daysLeft()}d left</span>
+          {#if daysLeft != null}
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-600/50 text-surface-400">{daysLeft}d left</span>
           {/if}
         {:else}
           <span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-600/50 text-surface-400">Invalid</span>
@@ -84,10 +84,10 @@
     onclick={handleClick}
   >
     <!-- Filmstrip timeline (enriched routes only) -->
-    {#if filmstripSlots().length > 0}
+    {#if filmstripSlots.length > 0}
       <div class="relative h-[44px] overflow-hidden rounded-t-lg">
         <div class="absolute inset-0 flex opacity-40">
-          {#each filmstripSlots() as slot}
+          {#each filmstripSlots as slot}
             <div class="flex-1 min-w-0 overflow-hidden bg-surface-800">
               <img
                 src={spriteUrl(route, slot.seg, slot.t)}

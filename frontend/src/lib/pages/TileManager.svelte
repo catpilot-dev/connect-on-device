@@ -5,6 +5,9 @@
   import { tileLabel, tileName } from '../tile-names.js'
   import { getTileSource, TILE_SOURCES } from '../tileSource.js'
 
+  // The backend refuses tile download and delete while driving
+  let { isOnroad = false } = $props()
+
   let mapContainer = $state(null)
   let map = null
   let L = null
@@ -18,31 +21,14 @@
   let selectedForDelete = $state([])
   let storage = $state({ total_mb: 0, tile_count: 0 })
   let progress = $state({ active: false, total: 0, done: 0, current: null, error: null })
-  let loading = $state(true)
   let error = $state(null)
   let pollTimer = null
-  let highlightedTile = $state(null) // {lat, lon} of tile hovered in list
   let gridLayerMap = {}  // "lat,lon" -> Leaflet rectangle layer
 
-  // Grid range for eastern China (covers most driving areas)
+  // Grid range covering China (18-54N, 72-136E)
   const LAT_MIN = 18, LAT_MAX = 54
   const LON_MIN = 72, LON_MAX = 136
   const GRID_STEP = 2
-
-  // Presets
-  const PRESETS = [
-    { name: 'Shanghai', tiles: [{ lat: 30, lon: 120 }] },
-    { name: 'Yangtze Delta', tiles: [
-      { lat: 30, lon: 118 }, { lat: 30, lon: 120 }, { lat: 30, lon: 122 },
-      { lat: 32, lon: 118 }, { lat: 32, lon: 120 }, { lat: 32, lon: 122 },
-      { lat: 28, lon: 118 }, { lat: 28, lon: 120 }, { lat: 28, lon: 122 },
-    ]},
-    { name: 'Beijing', tiles: [{ lat: 38, lon: 116 }, { lat: 40, lon: 116 }] },
-    { name: 'Guangdong', tiles: [
-      { lat: 22, lon: 112 }, { lat: 22, lon: 114 },
-      { lat: 24, lon: 112 }, { lat: 24, lon: 114 },
-    ]},
-  ]
 
   function tileKey(lat, lon) { return `${lat},${lon}` }
 
@@ -80,14 +66,6 @@
     updateGrid()
   }
 
-  function applyPreset(preset) {
-    if (progress.active) return
-    // Add preset tiles that aren't already downloaded or selected
-    const newTiles = preset.tiles.filter(t => !isDownloaded(t.lat, t.lon) && !isSelected(t.lat, t.lon))
-    selected = [...selected, ...newTiles]
-    updateGrid()
-  }
-
   function clearSelection() {
     selected = []
     selectedForDelete = []
@@ -101,27 +79,6 @@
     if (isDownloaded(lat, lon)) return { color: '#22c55e', weight: TILE_WEIGHT, fillOpacity: 0.14 }
     if (isSelected(lat, lon)) return { color: '#3b82f6', weight: TILE_WEIGHT, fillOpacity: 0.20 }
     return { color: '#3a4254', weight: TILE_WEIGHT, fillOpacity: 0.01 }
-  }
-
-  function highlightTileOnMap(lat, lon) {
-    highlightedTile = { lat, lon }
-    const key = tileKey(lat, lon)
-    const layer = gridLayerMap[key]
-    if (layer) {
-      layer.setStyle({ color: '#ef4444', weight: TILE_WEIGHT, fillColor: '#ef4444', fillOpacity: 0.35 })
-      layer.bringToFront()
-    }
-  }
-
-  function clearHighlight() {
-    if (!highlightedTile) return
-    const key = tileKey(highlightedTile.lat, highlightedTile.lon)
-    const layer = gridLayerMap[key]
-    if (layer) {
-      const style = tileStyle(highlightedTile.lat, highlightedTile.lon)
-      layer.setStyle({ color: style.color, weight: style.weight, fillColor: style.color, fillOpacity: style.fillOpacity })
-    }
-    highlightedTile = null
   }
 
   function updateGrid() {
@@ -188,7 +145,7 @@
   }
 
   async function startDownload() {
-    if (selected.length === 0 || progress.active) return
+    if (selected.length === 0 || progress.active || isOnroad) return
     error = null
     try {
       await startTileDownload(selected)
@@ -203,13 +160,13 @@
   let confirmRefresh = $state(false)
 
   function armRefresh() {
-    if (downloaded.length === 0 || progress.active) return
+    if (downloaded.length === 0 || progress.active || isOnroad) return
     confirmRefresh = true
   }
 
   async function refreshDownloaded() {
     confirmRefresh = false
-    if (downloaded.length === 0 || progress.active) return
+    if (downloaded.length === 0 || progress.active || isOnroad) return
     error = null
     try {
       // download_tile always fetches and overwrites, so this repairs stale or
@@ -229,26 +186,22 @@
     }
   }
 
-  async function handleDelete(lat, lon) {
-    try {
-      await deleteTile(lat, lon)
-      await refresh()
-    } catch (e) {
-      error = e.message
-    }
-  }
-
   async function handleDeleteSelected() {
-    if (selectedForDelete.length === 0) return
+    if (selectedForDelete.length === 0 || isOnroad) return
     error = null
-    try {
-      for (const t of selectedForDelete) {
+    // Keep going past failures; a 404 means the tile is already gone.
+    const failed = []
+    for (const t of selectedForDelete) {
+      try {
         await deleteTile(t.lat, t.lon)
+      } catch (e) {
+        if (e.status !== 404) failed.push({ ...t, message: e.message })
       }
-      selectedForDelete = []
-      await refresh()
-    } catch (e) {
-      error = e.message
+    }
+    selectedForDelete = failed.map(({ lat, lon }) => ({ lat, lon }))
+    await refresh()
+    if (failed.length) {
+      error = `Could not delete ${failed.map(t => tileLabel(t.lat, t.lon)).join(', ')}: ${failed[0].message}`
     }
   }
 
@@ -319,7 +272,6 @@
       error = e.message
     }
 
-    loading = false
     updateGrid()
   })
 
@@ -390,6 +342,9 @@
     {#if error}
       <div class="text-engage-red text-xs">{error}</div>
     {/if}
+    {#if isOnroad && !progress.active}
+      <div class="text-surface-400 text-xs">Downloading and deleting tiles is unavailable while driving.</div>
+    {/if}
     {#if progress.error}
       <div class="text-engage-red text-xs p-1.5 rounded bg-engage-red/10">{progress.error}</div>
     {/if}
@@ -434,7 +389,8 @@
         {:else if selectedForDelete.length > 0}
           <div class="flex-1 flex items-center justify-center gap-2">
             <button
-              class="px-3 py-1.5 text-xs rounded-lg bg-engage-red/20 text-engage-red hover:bg-engage-red/30 transition-colors"
+              class="px-3 py-1.5 text-xs rounded-lg bg-engage-red/20 text-engage-red hover:bg-engage-red/30 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              disabled={isOnroad}
               onclick={handleDeleteSelected}
             >
               Delete {selectedForDelete.length} selected
@@ -447,7 +403,8 @@
         {:else if selected.length > 0}
           <div class="flex-1 flex items-center justify-center gap-2">
             <button
-              class="px-3 py-1.5 text-xs rounded-lg bg-engage-blue text-white hover:bg-engage-blue/80 transition-colors"
+              class="px-3 py-1.5 text-xs rounded-lg bg-engage-blue text-white hover:bg-engage-blue/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              disabled={isOnroad}
               onclick={startDownload}
             >
               Download {selected.length} selected
@@ -465,7 +422,8 @@
 
         {#if downloaded.length > 0 && !confirmRefresh}
           <button
-            class="shrink-0 px-3 py-1.5 text-xs rounded-lg bg-engage-blue text-white hover:bg-engage-blue/80 transition-colors"
+            class="shrink-0 px-3 py-1.5 text-xs rounded-lg bg-engage-blue text-white hover:bg-engage-blue/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            disabled={isOnroad}
             onclick={armRefresh}
             title="Re-download all {downloaded.length} tiles ({storage.total_mb} MB)"
           >

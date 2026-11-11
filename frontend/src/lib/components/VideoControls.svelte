@@ -1,5 +1,6 @@
 <script>
   import { formatVideoTimeHMS, formatAbsoluteTime, formatEpochTime } from '../format.js'
+  import { frameInSecond } from '../playback-logic.js'
 
   /**
    * Video playback controls bar.
@@ -26,18 +27,18 @@
     screenshotBusy = false,
     hdSource = null,
     sources = [],
+    playbackRate = 1,
   } = $props()
 
   let showSpeedMenu = $state(false)
   let showSourceMenu = $state(false)
-  let playbackRate = $state(1)
 
   const sourceLabel = $derived(sources.find(s => s.id === hdSource)?.label ?? 'HD')
 
   const speeds = [0.5, 1, 1.5, 2]
   const SKIP_STEP = 5
   const currentSeg = $derived(Math.floor(currentTime / 60))
-  const currentFrame = $derived(String(Math.floor((currentTime % 1) * 20)).padStart(2, '0'))
+  const currentFrame = $derived(String(frameInSecond(currentTime)).padStart(2, '0'))
   // Prefer the log-derived per-frame time; fall back to route start + offset
   // for modes that have no frame times (MJPEG / HLS qcamera).
   const timeDisplay = $derived(
@@ -47,7 +48,6 @@
   )
 
   function setSpeed(rate) {
-    playbackRate = rate
     onRate(rate)
     showSpeedMenu = false
   }

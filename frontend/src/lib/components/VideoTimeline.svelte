@@ -57,7 +57,7 @@
 
   const SPRITE_COUNT = 20
   // Distribute sprites evenly by time across the route, regardless of segment count
-  const filmstripSlots = $derived(() => {
+  const filmstripSlots = $derived.by(() => {
     if (duration <= 0) return []
     const step = duration / SPRITE_COUNT
     return Array.from({ length: SPRITE_COUNT }, (_, i) => {
@@ -97,21 +97,31 @@
     window.removeEventListener('touchcancel', stopDrag)
   }
 
+  // A tap fires compatibility mousedown/mouseup after the touch sequence;
+  // Svelte's touch listeners are passive, so preventDefault cannot stop them.
+  let lastTouchAt = 0
+  function isCompatMouse(e) {
+    if (e.touches) { lastTouchAt = Date.now(); return false }
+    return Date.now() - lastTouchAt < 1000
+  }
+
   function startHandleDrag(handle, e) {
+    if (isCompatMouse(e)) return
     draggingHandle = handle
     isDragging = true
-    e.preventDefault()
+    if (!e.touches) e.preventDefault()
     e.stopPropagation()
     addDragListeners()
   }
 
   function startDrag(e) {
+    if (isCompatMouse(e)) return
     isDragging = true
     const t = getTimeFromEvent(e)
     dragOrigin = t
     prevSel = { start: selectionStart, end: selectionEnd }
     onSeek(t)
-    e.preventDefault()
+    if (!e.touches) e.preventDefault()
     addDragListeners()
   }
 
@@ -168,7 +178,7 @@
 <!-- Timeline scrubber: full-width, handles inside -->
 <div
   bind:this={timelineEl}
-  class="relative h-[44px] select-none group rounded-xl overflow-hidden cursor-pointer"
+  class="relative h-[44px] select-none touch-none group rounded-xl overflow-hidden cursor-pointer"
   role="slider"
   tabindex="0"
   aria-label="Video timeline"
@@ -190,7 +200,7 @@
   >
     <!-- Filmstrip background -->
     <div class="absolute inset-0 flex opacity-40">
-      {#each filmstripSlots() as slot}
+      {#each filmstripSlots as slot}
         <div class="flex-1 min-w-0 overflow-hidden bg-surface-800">
           <img
             src={spriteUrl(route, slot.seg, slot.t)}

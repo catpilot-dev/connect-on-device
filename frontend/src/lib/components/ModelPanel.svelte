@@ -4,7 +4,7 @@
   import Spinner from './Spinner.svelte'
   import ChevronIcon from './ChevronIcon.svelte'
   import { createPoll } from '../utils/poll.js'
-  import { fetchModels, fetchModelsActive, swapModel, checkModelUpdates, downloadModel, deviceReboot } from '../api.js'
+  import { fetchModels, swapModel, checkModelUpdates, downloadModel, deviceReboot } from '../api.js'
 
   let models = $state(null)
   let modelsLoading = $state(true)
@@ -15,6 +15,8 @@
   let updates = $state(null)
   let checking = $state(false)
   let downloading = $state(null)
+  let downloadError = $state(null)
+  let rebootError = $state(null)
 
   let activeDriving = $derived(models?.driving?.find(m => m.id === models?.active_driving))
   let activeDm = $derived(models?.dm?.find(m => m.id === models?.active_dm))
@@ -26,6 +28,9 @@
       if (!fresh.download || fresh.download.status !== 'downloading') {
         downloadPoll.stop()
         downloading = null
+        if (fresh.download?.status === 'error') {
+          downloadError = fresh.download.error || `Download of ${fresh.download.model_id} failed`
+        }
         if (updates && fresh.download?.status === 'complete') {
           const doneId = fresh.download.model_id
           const doneType = fresh.download.type
@@ -99,6 +104,17 @@
     }
   }
 
+  async function handleReboot() {
+    swapRebooting = true
+    rebootError = null
+    try {
+      await deviceReboot()
+    } catch (e) {
+      swapRebooting = false
+      rebootError = e.message
+    }
+  }
+
   async function handleCheckUpdates() {
     checking = true
     modelsError = null
@@ -113,6 +129,7 @@
 
   async function handleDownload(type, modelId) {
     downloading = modelId
+    downloadError = null
     try {
       await downloadModel(type, modelId)
       downloadPoll.start()
@@ -140,12 +157,15 @@
           <button
             class="px-2.5 py-1 text-xs rounded-lg transition-colors {swapRebooting ? 'bg-surface-700 text-surface-400' : 'bg-engage-green/20 hover:bg-engage-green/30'}"
             disabled={swapRebooting}
-            onclick={() => { swapRebooting = true; deviceReboot().catch(() => {}) }}
+            onclick={handleReboot}
           >{swapRebooting ? 'Rebooting...' : 'Reboot'}</button>
         {/if}
-        <button class="px-1 opacity-60 hover:opacity-100" onclick={() => { swapResult = null }}>x</button>
+        <button class="px-1 opacity-60 hover:opacity-100" onclick={() => { swapResult = null; rebootError = null }}>x</button>
       </div>
     </div>
+    {#if rebootError}
+      <div class="text-xs text-engage-red -mt-2 mb-3">Reboot failed: {rebootError}</div>
+    {/if}
   {/if}
 
   <!-- Driving Model Select -->
@@ -274,6 +294,10 @@
         Check for Updates
       {/if}
     </button>
+
+    {#if downloadError}
+      <p class="text-xs text-engage-red text-center mt-2">{downloadError}</p>
+    {/if}
 
     {#if updates}
       {#if updates.total === 0}

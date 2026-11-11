@@ -36,13 +36,19 @@
     open = false
     onCancel?.()
   }
+
+  // The native close event also fires after Confirm/Cancel close the dialog;
+  // only treat it as a cancel when the dialog was closed while still open.
+  function handleClose() {
+    if (open) handleCancel()
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <dialog
   bind:this={dialogEl}
   class="bg-surface-800 text-surface-100 rounded-xl border border-surface-700 shadow-2xl p-0 backdrop:bg-black/60 max-w-sm w-full"
-  onclose={handleCancel}
+  onclose={handleClose}
   onkeydown={(e) => e.key === 'Escape' && handleCancel()}
 >
   <div class="p-5">

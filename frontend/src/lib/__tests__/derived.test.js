@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildTimelineEvents, calcRouteStats } from '../derived.js'
+import { buildTimelineEvents } from '../derived.js'
 
 // ── buildTimelineEvents ─────────────────────────────────────
 
@@ -93,35 +93,5 @@ describe('buildTimelineEvents', () => {
     expect(types).toContain('user_flag')
     expect(types).toContain('alert')
     expect(types).toContain('overriding')
-  })
-})
-
-// ── calcRouteStats ──────────────────────────────────────────
-
-describe('calcRouteStats', () => {
-  it('sums engaged spans', () => {
-    const events = [
-      { type: 'engaged', route_offset_millis: 1000, end_route_offset_millis: 5000 },
-      { type: 'engaged', route_offset_millis: 10000, end_route_offset_millis: 20000 },
-    ]
-    const stats = calcRouteStats(events)
-    expect(stats.engagedMs).toBe(14000)
-  })
-
-  it('counts user_flags', () => {
-    const events = [
-      { type: 'user_flag', route_offset_millis: 1000 },
-      { type: 'user_flag', route_offset_millis: 2000 },
-      { type: 'engaged', route_offset_millis: 0, end_route_offset_millis: 60000 },
-    ]
-    const stats = calcRouteStats(events)
-    expect(stats.userFlags).toBe(2)
-    expect(stats.engagedMs).toBe(60000)
-  })
-
-  it('empty returns zeros', () => {
-    const stats = calcRouteStats([])
-    expect(stats.engagedMs).toBe(0)
-    expect(stats.userFlags).toBe(0)
   })
 })

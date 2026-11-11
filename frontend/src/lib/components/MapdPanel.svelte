@@ -1,11 +1,15 @@
 <script>
   import { onMount } from 'svelte'
   import Spinner from './Spinner.svelte'
-  import { fetchParams, mapdCheckUpdate, mapdUpdate, fetchTileList } from '../api.js'
+  import { mapdCheckUpdate, mapdUpdate, fetchTileList } from '../api.js'
   import { getTileSource, setTileSource as saveTileSource, TILE_SOURCES } from '../tileSource.js'
 
+  let { isOnroad = false, onOpenTiles } = $props()
+
+  // Versions come only from what the mapd endpoints confirm
   let mapdVersion = $state(null)
   let mapdLatest = $state(null)
+  let updateAvailable = $state(null)  // null until a check succeeds
   let mapdReleaseDate = $state(null)
   let mapdChecking = $state(false)
   let mapdUpdating = $state(false)
@@ -13,11 +17,7 @@
   let tileStorage = $state(null)
   let tileSource = $state(getTileSource())
 
-  onMount(async () => {
-    try {
-      const params = await fetchParams()
-      if (params.MapdVersion) mapdVersion = params.MapdVersion
-    } catch { /* ignore */ }
+  onMount(() => {
     handleMapdCheck()
     fetchTileList().then(d => { tileStorage = d.storage }).catch(() => {})
   })
@@ -27,14 +27,12 @@
     mapdError = null
     try {
       const res = await mapdCheckUpdate()
-      if (res.error) {
-        mapdError = res.error
-      } else {
-        mapdVersion = res.current
-        mapdLatest = res.latest
-        if (res.release_date) mapdReleaseDate = res.release_date
-      }
+      mapdVersion = res.current || null
+      mapdLatest = res.latest || null
+      updateAvailable = !!res.update_available
+      mapdReleaseDate = res.release_date || null
     } catch (e) {
+      updateAvailable = null
       mapdError = e.message
     } finally {
       mapdChecking = false
@@ -47,17 +45,16 @@
     mapdError = null
     try {
       const res = await mapdUpdate()
-      if (res.error) {
-        mapdError = res.error
-      } else {
-        mapdVersion = res.version || mapdLatest
-        mapdLatest = mapdVersion
-      }
+      mapdVersion = res.version || null
     } catch (e) {
       mapdError = e.message
-    } finally {
       mapdUpdating = false
+      return
     }
+    mapdUpdating = false
+    // Re-check so "Up to Date" reflects what the backend now reports
+    updateAvailable = null
+    await handleMapdCheck()
   }
 </script>
 
@@ -69,7 +66,7 @@
         {#if mapdReleaseDate}
           <span class="text-surface-500 text-xs">({mapdReleaseDate})</span>
         {/if}
-        {#if mapdLatest && mapdLatest !== mapdVersion}
+        {#if updateAvailable && mapdLatest && mapdLatest !== mapdVersion}
           <span class="text-surface-500">&rarr;</span>
           <span class="text-engage-green">{mapdLatest}</span>
         {/if}
@@ -89,14 +86,19 @@
           <Spinner />
           Checking
         </div>
-      {:else if mapdLatest && mapdLatest !== mapdVersion}
+      {:else if updateAvailable}
         <button
-          class="text-xs px-3 py-1.5 rounded-lg bg-engage-green/15 text-engage-green hover:bg-engage-green/25 transition-colors"
+          class="text-xs px-3 py-1.5 rounded-lg bg-engage-green/15 text-engage-green hover:bg-engage-green/25 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          disabled={isOnroad}
+          title={isOnroad ? 'Unavailable while driving' : ''}
           onclick={handleMapdUpdate}
         >
           Install Update
         </button>
-      {:else if mapdLatest}
+        {#if isOnroad}
+          <div class="text-[10px] text-surface-500 mt-0.5 text-right">Unavailable while driving</div>
+        {/if}
+      {:else if updateAvailable === false}
         <span class="text-xs px-3 py-1.5 text-surface-500">Up to Date</span>
       {:else}
         <button
@@ -107,7 +109,7 @@
     </div>
   </div>
   <div class="pt-3">
-    <button class="w-full flex items-center justify-between group" onclick={() => { window.location.href = '/tiles' }}>
+    <button class="w-full flex items-center justify-between group" onclick={() => { if (onOpenTiles) onOpenTiles(); else window.location.href = '/tiles' }}>
       <div class="text-left">
         <div class="text-sm text-surface-100">Map Tiles Management</div>
         <div class="text-xs text-surface-500 mt-0.5">{#if tileStorage}{tileStorage.tile_count} tiles &middot; {tileStorage.total_mb} MB{:else}Download and manage OSM offline tiles{/if}</div>

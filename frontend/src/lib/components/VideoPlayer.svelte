@@ -1,7 +1,8 @@
 <script>
-  import { onMount, onDestroy } from 'svelte'
+  import { onDestroy, untrack } from 'svelte'
   import Hls from 'hls.js'
-  import { spriteUrl, cameraUrl, mjpegUrl, fetchFrameTimes } from '../api.js'
+  import { cameraUrl, mjpegUrl, fetchFrameTimes } from '../api.js'
+  import { classifyHdError, hlsRefused } from '../playback-logic.js'
   import HudOverlay from './HudOverlay.svelte'
 
   /**
@@ -17,13 +18,11 @@
     files,
     hdSource = null,
     frozen = false,
-    selectionStart = 0,
     selectionEnd = 0,
     currentTime = $bindable(0),
     duration = $bindable(0),
     absoluteTime = $bindable(null),
     onTimeUpdate,
-    onDurationChange,
     onPlay,
     onPause,
     useMjpeg = false,
@@ -39,13 +38,17 @@
   let hdVideoEl = $state(null)
   let mjpegEl = $state(null)
   let hls = null
-  let isPlaying = $state(false)
   let isMuted = $state(true)
   let buffering = $state(true)
   let userWantsPause = false
+  // Applied to both elements and re-applied per HD segment: setting a new
+  // src resets playbackRate.
+  let rate = 1.0
 
   // HD (fcamera) state
   let hdSegment = $state(-1)
+  let hdLoadSeek = 0         // offset to seek to once the loading segment has metadata
+  let hdLoadAutoPlay = false // whether the loading segment should play
 
   // Per-frame capture times from the log, keyed by segment. The muxed MP4
   // carries no real timestamps, so the wall-clock label is read from here
@@ -68,8 +71,6 @@
   const showingMjpeg = $derived(useMjpeg && !showingHd)
   const activeVideo = $derived(showingHd ? hdVideoEl : videoEl)
 
-  const posterUrl = $derived(route ? spriteUrl(route, 0) : null)
-
   // ── HLS/MJPEG initialization ──────────────────────────────
 
   function initPlayer() {
@@ -79,10 +80,7 @@
     if (useMjpeg) {
       cleanupHls()
       const segCount = files.qcameras?.length || 0
-      if (segCount > 0) {
-        duration = segCount * 60
-        onDurationChange?.(duration)
-      }
+      if (segCount > 0) duration = segCount * 60
       buffering = false
       return
     }
@@ -96,7 +94,8 @@
     if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
       videoEl.src = hlsManifestUrl
       videoEl.addEventListener('loadedmetadata', () => {
-        if (!frozen) videoEl.play().catch(() => {})
+        // Hidden behind HD: stay loaded (it supplies duration) but don't play
+        if (!frozen && !showingHd) videoEl.play().catch(() => {})
       }, { once: true })
     } else if (Hls.isSupported()) {
       hls = new Hls({
@@ -122,10 +121,12 @@
       hls.loadSource(hlsManifestUrl)
       hls.attachMedia(videoEl)
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (!frozen) videoEl.play().catch(() => {})
+        if (!frozen && !showingHd) videoEl.play().catch(() => {})
       })
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) {
+          // 409 = onroad refusal: retrying would only repeat it
+          if (hlsRefused(data)) { buffering = false; return }
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError()
           else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad()
         }
@@ -146,7 +147,7 @@
   let mjpegRate = 1.0
 
   function startMjpeg(t = 0) {
-    if (!mjpegEl || !route) return
+    if (!mjpegEl || !route || frozen) return
     clearInterval(mjpegTimer)
     const segAligned = Math.floor(t / 60) * 60
     mjpegEl.src = mjpegUrl(route.local_id, t, 20, 5) + `&speed=${mjpegRate}&_=${Date.now()}`
@@ -154,13 +155,19 @@
     mjpegStartWall = Date.now() / 1000
     currentTime = segAligned
     mjpegPlaying = true
-    isPlaying = true
     onPlay?.()
     buffering = false
 
     mjpegTimer = setInterval(() => {
       const elapsed = Date.now() / 1000 - mjpegStartWall
-      currentTime = mjpegStartTime + elapsed * mjpegRate
+      const t = mjpegStartTime + elapsed * mjpegRate
+      if (duration > 0 && t >= duration) {
+        stopMjpeg()
+        currentTime = duration
+        onTimeUpdate?.(duration)
+        return
+      }
+      currentTime = t
       onTimeUpdate?.(currentTime)
     }, 200)
   }
@@ -170,7 +177,6 @@
     mjpegTimer = null
     if (mjpegEl) mjpegEl.src = ''
     mjpegPlaying = false
-    isPlaying = false
     onPause?.()
   }
 
@@ -192,20 +198,18 @@
   function handleSdDurationChange() {
     if (!videoEl || showingMjpeg) return
     duration = videoEl.duration
-    onDurationChange?.(videoEl.duration)
   }
 
   function handleSdPlay() {
-    if (showingHd || showingMjpeg) return
+    if (showingHd) { videoEl?.pause(); return }
+    if (showingMjpeg) return
     if (frozen) { videoEl?.pause(); return }
     if (userWantsPause) { videoEl?.pause(); return }
-    isPlaying = true
     onPlay?.()
   }
 
   function handleSdPause() {
     if (showingHd || showingMjpeg) return
-    isPlaying = false
     onPause?.()
   }
 
@@ -218,29 +222,55 @@
     if (seg < 0 || seg > maxSegment) return
 
     hdSegment = seg
+    hdLoadSeek = seekOffset
+    hdLoadAutoPlay = autoPlay
+    absoluteTime = null
     ensureFrameTimes(seg)
-    const url = cameraUrl(route.local_id, hdSource, seg)
-    hdVideoEl.src = url
+    hdVideoEl.src = cameraUrl(route.local_id, hdSource, seg)
     hdVideoEl.load()
-    hdVideoEl.addEventListener('loadedmetadata', () => {
-      if (seekOffset > 0) hdVideoEl.currentTime = seekOffset
-      if (autoPlay) hdVideoEl.play().catch(() => {})
-    }, { once: true })
-    hdVideoEl.addEventListener('error', () => {
-      onHevcFailed?.()
-    }, { once: true })
+  }
+
+  function handleHdLoadedMetadata() {
+    if (!hdVideoEl || !showingHd) return
+    hdVideoEl.playbackRate = rate
+    if (hdLoadSeek > 0) hdVideoEl.currentTime = hdLoadSeek
+    hdLoadSeek = 0
+    if (hdLoadAutoPlay && !frozen) hdVideoEl.play().catch(() => {})
+  }
+
+  // Only a codec/decode failure means HEVC is unsupported; a missing or
+  // unmuxable segment (404/500) skips that segment instead.
+  async function handleHdError() {
+    if (!hdVideoEl?.error || !showingHd || !route) return
+    const code = hdVideoEl.error.code
+    const seg = hdSegment, src = hdSource
+    let status = null
+    if (code === 2 || code === 4) {
+      try { status = (await fetch(cameraUrl(route.local_id, src, seg), { method: 'HEAD' })).status } catch {}
+    }
+    if (seg !== hdSegment || src !== hdSource) return  // moved on meanwhile
+    const kind = classifyHdError(code, status)
+    if (kind === 'ignore') return
+    if (kind === 'unsupported') { onHevcFailed?.(); return }
+    if (kind === 'segment' && seg < maxSegment) {
+      currentTime = (seg + 1) * 60
+      loadHdSegment(seg + 1, 0, hdLoadAutoPlay)
+      return
+    }
+    buffering = false
+    onPause?.()
   }
 
   function handleHdTimeUpdate() {
     if (!hdVideoEl || !showingHd) return
     const t = hdSegment * 60 + hdVideoEl.currentTime
     currentTime = t
+    // Cleared while this segment's frame times are loading or missing, so the
+    // label never shows another segment's clock.
     const times = frameTimes[hdSegment]
-    if (times?.length) {
-      const idx = Math.min(times.length - 1,
-                           Math.max(0, Math.round(hdVideoEl.currentTime * 20)))
-      absoluteTime = times[idx]
-    }
+    absoluteTime = times?.length
+      ? times[Math.min(times.length - 1, Math.max(0, Math.round(hdVideoEl.currentTime * 20)))]
+      : null
     onTimeUpdate?.(t)
   }
 
@@ -255,7 +285,6 @@
     if (nextSeg <= maxSegment) {
       loadHdSegment(nextSeg, 0, true)
     } else {
-      isPlaying = false
       onPause?.()
     }
   }
@@ -263,13 +292,11 @@
   function handleHdPlay() {
     if (!showingHd) return
     if (frozen) { hdVideoEl?.pause(); return }
-    isPlaying = true
     onPlay?.()
   }
 
   function handleHdPause() {
     if (!showingHd) return
-    isPlaying = false
     onPause?.()
   }
 
@@ -286,7 +313,6 @@
     if ((entering || switching) && hdVideoEl) {
       videoEl?.pause()
       userWantsPause = true
-      isPlaying = false
       onPause?.()
       const seg = Math.floor(currentTime / 60)
       const offset = currentTime % 60
@@ -296,8 +322,8 @@
       hdVideoEl.removeAttribute('src')
       hdVideoEl.load()
       hdSegment = -1
+      absoluteTime = null
       userWantsPause = true
-      isPlaying = false
       onPause?.()
       if (videoEl) {
         videoEl.pause()
@@ -322,6 +348,7 @@
     if (frozen) {
       if (videoEl && !videoEl.paused) videoEl.pause()
       if (hdVideoEl && !hdVideoEl.paused) hdVideoEl.pause()
+      untrack(() => { if (mjpegPlaying) stopMjpeg() })
     }
   })
 
@@ -342,7 +369,7 @@
   export function seek(time) {
     if (showingMjpeg) {
       currentTime = time
-      if (mjpegPlaying) startMjpeg(time)
+      if (mjpegPlaying && !frozen) startMjpeg(time)
       return
     }
     if (showingHd && hdVideoEl) {
@@ -388,22 +415,21 @@
     else { userWantsPause = true; v.pause() }
   }
 
-  export function setPlaybackRate(rate) {
+  export function setPlaybackRate(r) {
+    rate = r
     if (showingMjpeg) {
-      mjpegRate = rate
+      mjpegRate = r
       if (mjpegPlaying) startMjpeg(currentTime)
       return
     }
-    if (videoEl) videoEl.playbackRate = rate
+    for (const v of [videoEl, hdVideoEl]) {
+      if (v) { v.defaultPlaybackRate = r; v.playbackRate = r }
+    }
   }
 
   export function toggleMute() {
     isMuted = !isMuted
     if (videoEl) videoEl.muted = isMuted
-    return isMuted
-  }
-
-  export function getMuted() {
     return isMuted
   }
 </script>
@@ -445,6 +471,8 @@
     x5-video-player-type="h5"
     preload="auto"
     ontimeupdate={handleHdTimeUpdate}
+    onloadedmetadata={handleHdLoadedMetadata}
+    onerror={handleHdError}
     onplay={handleHdPlay}
     onpause={handleHdPause}
     onended={handleHdEnded}

@@ -78,18 +78,3 @@ export function buildTimelineEvents(rawEvents, routeDurationMs) {
 
   return result
 }
-
-/**
- * Calculate engagement stats from timeline events
- * @param {Array} events
- * @returns {{ engagedMs: number, userFlags: number }}
- */
-export function calcRouteStats(events) {
-  let engagedMs = 0
-  let userFlags = 0
-  for (const ev of events) {
-    if (ev.type === 'engaged') engagedMs += ev.end_route_offset_millis - ev.route_offset_millis
-    else if (ev.type === 'user_flag') userFlags++
-  }
-  return { engagedMs, userFlags }
-}

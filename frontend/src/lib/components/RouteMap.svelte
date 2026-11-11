@@ -8,7 +8,7 @@
    * - Polyline colored by engagement state (green/blue/grey)
    * - CircleMarker synced to video currentTime
    * - Auto-fit bounds on load
-   * - Configurable tile source (AMap for China, CartoDB for overseas)
+   * - Configurable tile source (AMap for China, OSM for overseas)
    */
 
   /** @type {{ coords: Array, events?: Array, currentTime?: number, durationMs?: number, selectionStart?: number, selectionEnd?: number, visible?: boolean, startLat?: number, startLng?: number, onSeek?: Function }} */
@@ -21,7 +21,8 @@
 
   // Dynamically import Leaflet (it accesses `window` on import)
   let L = null
-  let tileConfig = TILE_SOURCES[getTileSource()] || TILE_SOURCES.amap
+  // Unknown stored value: same default as tileSource.js (cartodb, not exported there)
+  let tileConfig = TILE_SOURCES[getTileSource()] || TILE_SOURCES.cartodb
 
   /** Convert coord to map projection — GCJ-02 for AMap, passthrough for WGS-84 tiles */
   function toMapCoord(lat, lng) {

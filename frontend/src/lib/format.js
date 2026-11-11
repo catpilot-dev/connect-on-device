@@ -15,11 +15,6 @@ export function formatDuration(minutes) {
   return hrs > 0 ? `${hrs}h ${min}m` : `${min}m`
 }
 
-/** Format duration in milliseconds */
-export function formatDurationMs(ms) {
-  return formatDuration(ms / 60000)
-}
-
 /** Get route duration in milliseconds from start/end time */
 export function getRouteDurationMs(route) {
   if (!route?.start_time || !route?.end_time) {
@@ -130,11 +125,4 @@ export function formatBytes(bytes) {
   const i = Math.floor(Math.log(bytes) / Math.log(1024))
   const val = bytes / Math.pow(1024, i)
   return `${val.toFixed(i > 0 ? 1 : 0)} ${units[i]}`
-}
-
-/** Format a storage percent as colored level */
-export function storageLevel(percentFree) {
-  if (percentFree < 10) return 'critical'
-  if (percentFree < 25) return 'warning'
-  return 'ok'
 }

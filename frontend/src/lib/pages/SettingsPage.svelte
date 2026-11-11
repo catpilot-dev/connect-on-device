@@ -8,12 +8,11 @@
   import { createPoll } from '../utils/poll.js'
   import { fetchParams, setParam,
     fetchSoftware, softwareCheck, softwareDownload, softwareInstall, softwareBranch, softwareUninstall,
-    softwarePreparePlugins,
     fetchLateralDelay, fetchDeviceInfo, deviceReboot, devicePoweroff, deviceSetLanguage,
     fetchToggles, setToggle, fetchStorage,
     fetchSshKeys, setSshKeys, removeSshKeys } from '../api.js'
   import { formatBytes } from '../format.js'
-  import { storageInfo } from '../stores.js'
+  import { isMetric } from '../stores.js'
 
   let { isOnroad = false } = $props()
   let params = $state({})
@@ -33,7 +32,7 @@
   let swLoading = $state(true)
   let swError = $state(null)
   let swChecking = $state(false)
-  let swInstallPhase = $state(null)  // null | 'downloading' | 'preparing' | 'installing' | 'rebooting'
+  let swInstallPhase = $state(null)  // null | 'downloading' | 'installing' | 'rebooting'
   let swChecked = $state(false)
   const swRepoUrl = $derived(sw?.GitRemote?.replace(/\.git$/, '') || null)
 
@@ -59,13 +58,19 @@
     } catch { /* ignore */ }
   }, 2000)
 
-  onDestroy(() => { swPoll.stop() })
+  // Download progress poll and post-install reboot poll (cleaned up on destroy)
+  let dlPoll = null
+  let rebootPoll = null
+  const REBOOT_TIMEOUT_MS = 5 * 60 * 1000
+
+  onDestroy(() => {
+    swPoll.stop()
+    dlPoll?.stop()
+    if (rebootPoll) { clearInterval(rebootPoll); rebootPoll = null }
+  })
 
   const SECTIONS = [
-    {
-      title: 'Driving',
-      items: [],
-    },
+    { title: 'Driving' },
   ]
 
   let storagePct = $derived(storage ? Math.round(100 - storage.percent_free) : 0)
@@ -90,7 +95,7 @@
   function onDevOpen(open) {
     if (open && !dev) {
       fetchDeviceInfo().then(d => { dev = d }).catch(() => {})
-      fetchStorage().then(s => { storage = s; storageInfo.set(s) }).catch(() => {})
+      fetchStorage().then(s => { storage = s }).catch(() => {})
     }
   }
 
@@ -123,7 +128,7 @@
       if (sw.UpdateAvailable) swChecked = true
       if (sw.UpdaterFetchAvailable) swChecked = true
       if (sw.UpdaterState && sw.UpdaterState !== 'idle') {
-        if (sw.UpdaterState === 'checking') swChecking = true
+        if (sw.UpdaterState === 'checking...') swChecking = true
         swPoll.start()
       }
     } catch (e) {
@@ -152,7 +157,8 @@
     try {
       swInstallPhase = 'downloading'
       await softwareDownload()
-      const dlPoll = createPoll(async () => {
+      dlPoll?.stop()
+      dlPoll = createPoll(async () => {
         try {
           sw = await fetchSoftware()
           if (sw.UpdateAvailable) {
@@ -175,8 +181,6 @@
   async function handleSwInstall() {
     swError = null
     try {
-      swInstallPhase = 'preparing'
-      try { await softwarePreparePlugins() } catch { /* no plugins in branch — fine */ }
       swInstallPhase = 'installing'
       await softwareInstall()
       swInstallPhase = 'rebooting'
@@ -188,16 +192,30 @@
   }
 
   function waitForReboot() {
-    // Poll until server comes back after reboot, then refresh state
-    const rebootPoll = setInterval(async () => {
+    // COD is its own process and keeps answering while the device goes down,
+    // so a success only counts after a poll has failed (the server went away).
+    if (rebootPoll) clearInterval(rebootPoll)
+    const startedAt = Date.now()
+    let wentDown = false
+    const stop = () => { clearInterval(rebootPoll); rebootPoll = null }
+    rebootPoll = setInterval(async () => {
+      if (Date.now() - startedAt > REBOOT_TIMEOUT_MS) {
+        stop()
+        swInstallPhase = null
+        swError = wentDown
+          ? 'Device has not come back after the reboot. Reload this page once it is up.'
+          : 'Device did not reboot. Try INSTALL again or reboot it from the Device card.'
+        return
+      }
       try {
         const fresh = await fetchSoftware()
-        // Server is back — update complete
-        clearInterval(rebootPoll)
+        if (!wentDown || !rebootPoll) return
+        // Server is back after the reboot: update complete
+        stop()
         sw = fresh
         swInstallPhase = null
         swChecked = true
-      } catch { /* still rebooting */ }
+      } catch { wentDown = true /* rebooting */ }
     }, 3000)
   }
 
@@ -238,6 +256,12 @@
     { key: 'RecordFront', label: 'Record Driver Camera' },
     { key: 'RecordAudio', label: 'Record Audio' },
     { key: 'IsMetric', label: 'Use Metric System' },
+    // COD's own setting (route metadata file, not an openpilot param)
+    {
+      key: 'CodReverseGeocode',
+      label: 'Look Up Route Addresses Online',
+      desc: "Sends each drive's start and end position to nominatim.openstreetmap.org",
+    },
   ]
 
   const DEV_DEFS = [
@@ -247,6 +271,15 @@
     { key: 'LongitudinalManeuverMode', label: 'Longitudinal Maneuver Mode' },
     { key: 'AlphaLongitudinalEnabled', label: 'openpilot Longitudinal Control (Alpha)' },
   ]
+
+  // Mirrors ONROAD_LOCKED_TOGGLES in handlers/params.py: POST /v1/toggles
+  // refuses these with 409 while driving.
+  const ONROAD_LOCKED_TOGGLES = new Set([
+    'AdbEnabled', 'JoystickDebugMode', 'LongitudinalManeuverMode',
+    'AlphaLongitudinalEnabled', 'OpenpilotEnabledToggle',
+    'RecordFront', 'RecordAudio',
+  ])
+  const toggleLocked = (key) => isOnroad && ONROAD_LOCKED_TOGGLES.has(key)
 
   // Mutual exclusion: toggling one on turns the other off
   const TOGGLE_MUTEX = {
@@ -267,13 +300,15 @@
     toggles[key] = newVal
     // Mutual exclusion: turning one on turns the other off
     const mutex = TOGGLE_MUTEX[key]
+    const prevMutex = mutex ? toggles[mutex] : undefined
     if (newVal && mutex) toggles[mutex] = false
     toggling = key
     try {
       await setToggle(key, newVal)
+      if (key === 'IsMetric') isMetric.set(newVal)
     } catch (e) {
       toggles[key] = prev
-      if (mutex) toggles[mutex] = !prev ? false : toggles[mutex]
+      if (mutex) toggles[mutex] = prevMutex
       error = e.message
     } finally {
       toggling = null
@@ -377,42 +412,6 @@
               {/each}
             </div>
           {/if}
-          {#each section.items.filter(i => i.key in params) as item}
-            {#if item.type === 'bool'}
-              <div class="flex items-center justify-between gap-4">
-                <div>
-                  <div class="text-sm text-surface-100">{item.label}</div>
-                  <div class="text-xs text-surface-500 mt-0.5">{item.desc}</div>
-                </div>
-                <Toggle
-                  checked={params[item.key]}
-                  disabled={saving === item.key}
-                  label={item.label}
-                  onCheckedChange={() => toggle(item.key)}
-                />
-              </div>
-            {:else if item.type === 'pills'}
-              {@const disabled = item.dependsOn ? !params[item.dependsOn] : false}
-              <div class="{disabled ? 'opacity-40 pointer-events-none' : ''}">
-                <div class="flex items-center gap-2">
-                  <div class="text-sm text-surface-100">{item.label}</div>
-                  <div class="flex-1"></div>
-                {#each item.options as opt, i}
-                  {@const val = String(typeof opt === 'string' ? i : opt)}
-                  {@const active = String(params[item.key]) === val}
-                  <button
-                    class="px-2.5 py-1 text-xs rounded-full transition-colors {active ? 'bg-engage-blue/20 text-engage-blue border border-engage-blue/40' : 'bg-surface-700 text-surface-300 border border-surface-600 hover:border-surface-500'}"
-                    {disabled}
-                    onclick={() => setOffset(item.key, typeof opt === 'string' ? i : opt)}
-                  >
-                    {opt}{item.suffix || ''}
-                  </button>
-                {/each}
-                </div>
-                {#if item.desc}<div class="text-xs text-surface-500 mt-0.5">{item.desc}</div>{/if}
-              </div>
-            {/if}
-          {/each}
           {#if section.title === 'Driving' && latDelay && !latDelay.error}
             <div class="pt-3 ">
               <div class="flex items-center justify-between">
@@ -477,10 +476,10 @@
               <div class="text-sm text-right">
                 {#if swInstallPhase === 'downloading'}
                   <span class="text-surface-400">downloading...</span>
-                {:else if swChecking || sw.UpdaterState === 'checking'}
+                {:else if swChecking || sw.UpdaterState === 'checking...'}
                   <span class="text-surface-400">checking...</span>
                 {:else if sw.UpdaterState && sw.UpdaterState !== 'idle'}
-                  <span class="text-surface-400">{sw.UpdaterState}...</span>
+                  <span class="text-surface-400">{sw.UpdaterState}</span>
                 {:else if sw.UpdateFailedCount > 0}
                   <span class="text-engage-red">failed to check for update</span>
                 {:else if sw.UpdaterFetchAvailable && sw.UpdaterNewDescription}
@@ -522,7 +521,7 @@
                 {#if swInstallPhase && swInstallPhase !== 'downloading'}
                   <button class="text-xs px-3 py-1.5 rounded-lg bg-surface-700 text-surface-500 flex items-center gap-1.5" disabled>
                     <Spinner />
-                    <span>{swInstallPhase === 'preparing' ? 'PREPARING' : swInstallPhase === 'rebooting' ? 'REBOOTING' : 'INSTALLING'}</span>
+                    <span>{swInstallPhase === 'rebooting' ? 'REBOOTING' : 'INSTALLING'}</span>
                   </button>
                 {:else}
                   <button
@@ -605,10 +604,18 @@
         <div class="space-y-4">
           {#each TOGGLE_DEFS as t}
             <div class="flex items-center justify-between gap-3">
-              <div class="text-sm text-surface-100">{t.label}</div>
+              <div>
+                <div class="text-sm text-surface-100">{t.label}</div>
+                {#if t.desc}
+                  <div class="text-xs text-surface-500 mt-0.5">{t.desc}</div>
+                {/if}
+                {#if toggleLocked(t.key)}
+                  <div class="text-xs text-surface-500 mt-0.5">Unavailable while driving</div>
+                {/if}
+              </div>
               <Toggle
                 checked={toggles[t.key]}
-                disabled={toggling === t.key}
+                disabled={toggling !== null || toggleLocked(t.key)}
                 label={t.label}
                 onCheckedChange={() => handleToggle(t.key)}
               />
@@ -711,10 +718,15 @@
         <div class="space-y-4">
           {#each DEV_DEFS as t}
             <div class="flex items-center justify-between gap-3">
-              <div class="text-sm text-surface-100">{t.label}</div>
+              <div>
+                <div class="text-sm text-surface-100">{t.label}</div>
+                {#if toggleLocked(t.key)}
+                  <div class="text-xs text-surface-500 mt-0.5">Unavailable while driving</div>
+                {/if}
+              </div>
               <Toggle
                 checked={toggles[t.key]}
-                disabled={toggling === t.key}
+                disabled={toggling !== null || toggleLocked(t.key)}
                 label={t.label}
                 onCheckedChange={() => handleToggle(t.key)}
               />

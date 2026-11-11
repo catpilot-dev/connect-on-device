@@ -8,11 +8,13 @@
   // Panels COD ships itself, which stay reachable regardless of the plugin's
   // own `panel` flag or enabled state. mapd's panel is really offline tile file
   // management — downloading and deleting OSM data that speedlimitd reads
-  // directly — so it must not depend on the mapd process running. mapd is
-  // currently disabled for stability; see pfeiferj/mapd#88.
+  // directly — so it must not depend on the mapd process running, even though
+  // mapd is normally enabled.
   const ALWAYS_AVAILABLE_PANEL = new Set(['mapd'])
   import ChevronIcon from '../components/ChevronIcon.svelte'
   import { fetchPlugins, togglePlugin, setPluginParam, deviceReboot, fetchPluginRepo, setPluginRepo, installPluginRepo } from '../api.js'
+
+  let { isOnroad = false, onOpenTiles } = $props()
 
   let plugins = $state(null)
   let loading = $state(true)
@@ -224,7 +226,7 @@
       >
         {#if installing}
           <span class="inline-flex items-center gap-2">
-            <Spinner size="sm" />
+            <Spinner />
             {repo.installed ? 'Updating...' : 'Installing...'}
           </span>
         {:else}
@@ -292,7 +294,7 @@
           </button>
           <Toggle
             checked={plugin.enabled}
-            disabled={plugin.locked || togglingPlugin === plugin.id}
+            disabled={plugin.locked || togglingPlugin !== null}
             label={plugin.name}
             onCheckedChange={() => handleToggle(plugin.id)}
           />
@@ -306,7 +308,7 @@
           {/if}
           {#if plugin.id === 'mapd'}
             <div class="pt-4 border-t border-surface-700 mt-4">
-              <MapdPanel />
+              <MapdPanel {isOnroad} {onOpenTiles} />
             </div>
           {/if}
           {#if plugin.settings?.length}
