@@ -2,85 +2,46 @@ import asyncio
 import json
 import logging
 import os
-import socket
-import subprocess
-import time
+from contextlib import suppress
 from pathlib import Path
 
 from aiohttp import web
 
 from handler_helpers import error_response, get_route_or_404, resolve_route_name
+from handlers.middleware import is_onroad
 
 logger = logging.getLogger("connect")
 
 # ─── HUD video rendering state ───────────────────────────────────────
-# fullname -> {proc, status_file, output, start, end}
+# fullname -> {proc, status_file, log, output, partial, start, end, watcher,
+#              cancelled?, error?}; proc is None while the render is spawning.
+# At most one render runs across all routes: they share hud_cache/preview.jpg,
+# and a C3 cannot afford two UI replays and x264 encoders at once.
 _hud_prerender_tasks: dict = {}
 
-from config import (COD_HUD_CACHE_DIR, COD_HLS_TMP_DIR,
+from config import (COD_HUD_CACHE_DIR,
                      OPENPILOT_DIR as _OPENPILOT_DIR_STR,
                      PYTHON_BIN)
 
 HUD_CACHE_DIR = Path(COD_HUD_CACHE_DIR)
-RENDER_HLS_DIR = Path(COD_HLS_TMP_DIR)
 RENDER_SCRIPT_HEADLESS = Path(__file__).parent.parent / "render_clip_headless.py"
 OPENPILOT_DIR = Path(_OPENPILOT_DIR_STR)
 
-MANAGER_CMD = [PYTHON_BIN, "./manager.py"]
-MANAGER_CWD = os.path.join(_OPENPILOT_DIR_STR, "openpilot/system/manager")
+# Names what the render varies with: clip()'s BIG layout at its fixed 20 fps.
+# A new tag orphans older renders; the HUD cache cap evicts them.
+RENDER_TAG = "big20"
 
+# Rough figures shown before a render starts, not measurements: the recorder
+# encodes x264 at CRF 23, so size varies with content, and the render speed
+# has not been measured for the current recorder (0.2x is carried over; the
+# frontend's own estimate uses the same factor).
+EST_BITRATE_MBPS = 3.0
+EST_RENDER_SPEED = 0.2
+EST_SETUP_SEC = 15
 
-def _is_manager_running() -> bool:
-    """Check if openpilot manager is running."""
-    result = subprocess.run(["pgrep", "-f", "manager.py"], capture_output=True)
-    return result.returncode == 0
-
-
-def _start_manager():
-    """Restart openpilot manager after HUD operations."""
-    logger.info("Restarting openpilot manager...")
-    # Kill any leftover UI/replay processes
-    subprocess.run(["pkill", "-f", "selfdrive.ui.ui"], capture_output=True)
-    time.sleep(0.5)
-
-    env = os.environ.copy()
-    env["PYTHONPATH"] = _OPENPILOT_DIR_STR
-    env["PATH"] = "/usr/local/venv/bin:/usr/local/bin:/usr/bin:/bin"
-    env["HOME"] = os.environ.get("HOME", "/root")
-
-    try:
-        subprocess.Popen(
-            MANAGER_CMD,
-            cwd=MANAGER_CWD,
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        logger.info("Manager started")
-    except Exception as e:
-        logger.error("Failed to start manager: %s", e)
-
-
-async def _ensure_manager():
-    """Verify openpilot manager is running after HUD cleanup; restart if not."""
-    loop = asyncio.get_event_loop()
-    await asyncio.sleep(2)
-    running = await loop.run_in_executor(None, _is_manager_running)
-    if running:
-        logger.info("Manager verified running")
-        return
-    logger.warning("Manager not running, restarting...")
-    await loop.run_in_executor(None, _start_manager)
-
-
-# Quality presets — 0.2x replay, 2fps capture → 10 unique frames/route-sec
-# Post-processed: 5x speedup + frame-dup to target fps. wall_duration ≈ 5x duration
-QUALITY_PRESETS = {
-    "high":   {"fps": 20, "bitrate_mbps": 3.0},
-    "medium": {"fps": 20, "bitrate_mbps": 1.5},
-    "low":    {"fps": 10, "bitrate_mbps": 0.8},
-}
+RENDER_POLL_SEC = 2.0          # how often a running render checks for onroad
+RENDER_STOP_TIMEOUT_SEC = 10   # SIGTERM grace before SIGKILL
+STDERR_TAIL_BYTES = 300
 
 
 def _get_render_script() -> Path | None:
@@ -106,10 +67,21 @@ def _is_render_available() -> bool:
 
 # ─── HUD pre-render endpoints ────────────────────────────────────────
 
-def _hud_cache_path(fullname: str, start: float, end: float, quality: str = "high") -> Path:
+def _parse_range(start, end) -> tuple[int, int]:
+    """Whole seconds, as clip() renders them. Raises TypeError/ValueError/OverflowError."""
+    return round(float(start)), round(float(end))
+
+
+def _hud_cache_path(fullname: str, start: int, end: int) -> Path:
     """Build the cache path for a rendered HUD video."""
     safe = fullname.replace("/", "_")
-    return HUD_CACHE_DIR / f"{safe}_{int(start)}_{int(end)}_{quality}.mp4"
+    return HUD_CACHE_DIR / f"{safe}_{start}_{end}_{RENDER_TAG}.mp4"
+
+
+def _partial_path(output: Path) -> Path:
+    """Where the recorder writes until the render finishes; must match
+    render_clip_headless._partial_output."""
+    return output.with_suffix(".partial.mp4")
 
 
 def _read_status_file(path: str) -> dict | None:
@@ -118,6 +90,85 @@ def _read_status_file(path: str) -> dict | None:
         return json.loads(Path(path).read_text())
     except Exception:
         return None
+
+
+def _task_running(task: dict) -> bool:
+    proc = task["proc"]
+    return not task.get("cancelled") and (proc is None or proc.returncode is None)
+
+
+def render_busy() -> bool:
+    """True while a HUD render is being spawned or its process is still alive.
+
+    The background workers (screenshots, clips) yield to it.
+    """
+    for task in _hud_prerender_tasks.values():
+        proc = task["proc"]
+        if proc is None:
+            if not task.get("cancelled"):
+                return True
+        elif proc.returncode is None:
+            return True
+    return False
+
+
+def _stderr_tail(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - STDERR_TAIL_BYTES))
+            data = f.read()
+    except OSError:
+        return ""
+    return data.decode("utf-8", "replace").replace("\r", "\n").strip()
+
+
+def _remove_render_files(task: dict, *keys: str):
+    """Unlink the task's files named by keys, unless a newer render of the same
+    range has taken them over."""
+    if any(t is not task and t["partial"] == task["partial"]
+           for t in _hud_prerender_tasks.values()):
+        return
+    for key in keys:
+        with suppress(OSError):
+            Path(task[key]).unlink(missing_ok=True)
+
+
+async def _stop_render(task: dict):
+    """SIGTERM the render (its handler records the error and cleans up), SIGKILL
+    if it is still running after RENDER_STOP_TIMEOUT_SEC, and reap it."""
+    proc = task["proc"]
+    if proc is None or proc.returncode is not None:
+        return
+    with suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=RENDER_STOP_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+
+
+async def _watch_render(task: dict):
+    """Stop the render if the car goes onroad; drop its partial output unless it finished."""
+    proc = task["proc"]
+    while True:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=RENDER_POLL_SEC)
+            break
+        except asyncio.TimeoutError:
+            pass
+        if is_onroad():
+            task["error"] = "Render stopped: the car went onroad"
+            logger.info("HUD render stopped for onroad: %s", task["output"])
+            await _stop_render(task)
+            break
+    status = _read_status_file(task["status_file"]) or {}
+    if status.get("status") == "complete" and Path(task["output"]).is_file():
+        _remove_render_files(task, "log")
+    else:
+        _remove_render_files(task, "partial")
 
 
 async def handle_hud_prerender(request: web.Request) -> web.Response:
@@ -135,124 +186,105 @@ async def handle_hud_prerender(request: web.Request) -> web.Response:
     except Exception:
         body = {}
 
-    start_sec = body.get("start", 0)
-    end_sec = body.get("end", (max_seg + 1) * 60)
+    try:
+        start_sec, end_sec = _parse_range(body.get("start", 0), body.get("end", (max_seg + 1) * 60))
+    except (TypeError, ValueError, OverflowError):
+        return error_response("Invalid time range")
     duration = end_sec - start_sec
     if duration <= 0:
-        raise web.HTTPBadRequest(text=json.dumps({"error": "Invalid time range"}))
+        return error_response("Invalid time range")
 
     if not _is_render_available():
         raise web.HTTPServiceUnavailable(
             text=json.dumps({"error": "HUD rendering not available (missing raylib or ui.py)"}))
 
-    # Accept explicit fps, or fall back to quality preset
-    quality = body.get("quality")
-    if quality and quality in QUALITY_PRESETS:
-        preset = QUALITY_PRESETS[quality]
-    else:
-        preset = QUALITY_PRESETS["high"]
-    render_fps = preset["fps"]
-    render_bitrate = preset["bitrate_mbps"]
+    estimates = {
+        "estimated_mb": round(duration * EST_BITRATE_MBPS / 8),
+        "wall_duration": round(duration / EST_RENDER_SPEED + EST_SETUP_SEC),
+    }
 
-    estimated_mb = round(duration * render_bitrate / 8)
-    wall_duration = round(duration / 0.2 + 15)
-
-    # "drm_" is historical; kept so existing cached renders still match
-    cache_tag = f"drm_f{render_fps}"
-
-    # Check cache — already rendered?
-    cache_mp4 = _hud_cache_path(fullname, start_sec, end_sec, cache_tag)
-    if cache_mp4.exists() and cache_mp4.stat().st_size > 1000:
+    # Only a finished render is ever at the cache path
+    cache_mp4 = _hud_cache_path(fullname, start_sec, end_sec)
+    if cache_mp4.is_file():
         return web.json_response({
-            "status": "complete",
-            "elapsed_sec": duration,
-            "total_sec": duration,
-            "estimated_mb": estimated_mb,
-            "wall_duration": wall_duration,
+            "status": "complete", "elapsed_sec": duration, "total_sec": duration, **estimates,
         })
 
-    # Check running task for same route+range
     existing = _hud_prerender_tasks.get(fullname)
-    if existing:
-        ex_start = existing.get("start", 0)
-        ex_end = existing.get("end", 0)
-        proc = existing.get("proc")
-        if ex_start == start_sec and ex_end == end_sec and proc and proc.returncode is None:
-            # Same render in progress — read status file for progress
-            status_data = _read_status_file(existing["status_file"])
-            if status_data:
-                return web.json_response(status_data)
-            return web.json_response({"status": "rendering", "elapsed_sec": 0, "total_sec": duration})
+    if existing and _task_running(existing) and (existing["start"], existing["end"]) == (start_sec, end_sec):
+        status_data = _read_status_file(existing["status_file"]) or {}
+        return web.json_response({
+            "status": "rendering", "elapsed_sec": status_data.get("elapsed_sec", 0),
+            "total_sec": duration, **estimates,
+        })
 
-        # Different range or finished process — kill old one
-        if proc and proc.returncode is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+    if any(fn != fullname and _task_running(t) for fn, t in _hud_prerender_tasks.items()):
+        return error_response("A HUD video for another route is still rendering", 409)
 
-    # Prepare paths
+    # Reserve the slot before the first await so a concurrent request sees it
     HUD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     local_id = route["_local_id"]
     dongle_id = route["dongle_id"]
-    status_file = str(HUD_CACHE_DIR / f"{local_id}_{int(start_sec)}_{int(end_sec)}.status.json")
-    output = str(cache_mp4)
+    stem = HUD_CACHE_DIR / f"{local_id}_{start_sec}_{end_sec}"
+    task = {
+        "proc": None,
+        "status_file": f"{stem}.status.json",
+        "log": f"{stem}.log",
+        "output": str(cache_mp4),
+        "partial": str(_partial_path(cache_mp4)),
+        "start": start_sec,
+        "end": end_sec,
+    }
+    _hud_prerender_tasks[fullname] = task
+
+    # Same route, different range: replace the running render
+    if existing and _task_running(existing):
+        existing["cancelled"] = True
+        await _stop_render(existing)
+        _remove_render_files(existing, "partial", "status_file", "log")
+    if task.get("cancelled"):
+        return error_response("HUD render was cancelled before it started", 409)
+
+    for key in ("status_file", "partial"):
+        Path(task[key]).unlink(missing_ok=True)
 
     # Determine python and script paths
     python_bin = PYTHON_BIN if os.path.isfile(PYTHON_BIN) else sys.executable
-    render_script = _get_render_script()
-    script = str(render_script)
-
-    # Extract route metadata for MP4 embedding
-    route_date = ""
-    parts = fullname.split("/")
-    if len(parts) == 2:
-        route_date = parts[1]  # e.g. "2026-02-23--12-38-40"
-    op_version = route.get("version", "")
-    op_branch = route.get("git_branch", "")
-    op_commit = route.get("git_commit", "")
-    car_fingerprint = route.get("platform", "")
+    script = str(_get_render_script())
 
     cmd = [
         python_bin, script,
-        "--route-name", fullname.replace("/", "|"),
         "--local-id", local_id,
         "--dongle-id", dongle_id,
         "--data-dir", str(store.data_dir),
         "--start", str(start_sec),
         "--end", str(end_sec),
-        "--fps", str(render_fps),
-        "--route-date", route_date,
-        "--op-version", op_version,
-        "--op-branch", op_branch,
-        "--op-commit", op_commit,
-        "--car-fingerprint", car_fingerprint,
-        "--output", output,
-        "--status-file", status_file,
+        "--output", task["output"],
+        "--status-file", task["status_file"],
     ]
-    logger.info("Launching HUD render: %s (%.0fs-%.0fs, fps=%d)",
-                fullname, start_sec, end_sec, render_fps)
+    logger.info("Launching HUD render: %s (%ds-%ds)", fullname, start_sec, end_sec)
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        with open(task["log"], "wb") as log:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=log,
+            )
+    except OSError as e:
+        if _hud_prerender_tasks.get(fullname) is task:
+            del _hud_prerender_tasks[fullname]
+        return error_response(f"Failed to start HUD render: {e}", 500)
+    task["proc"] = proc
 
-    _hud_prerender_tasks[fullname] = {
-        "proc": proc,
-        "status_file": status_file,
-        "output": output,
-        "start": start_sec,
-        "end": end_sec,
-    }
+    if task.get("cancelled"):
+        await _stop_render(task)
+        _remove_render_files(task, "partial", "status_file", "log")
+        return error_response("HUD render was cancelled before it started", 409)
+    task["watcher"] = asyncio.create_task(_watch_render(task))
 
     return web.json_response({
-        "status": "rendering",
-        "elapsed_sec": 0,
-        "total_sec": duration,
-        "estimated_mb": estimated_mb,
-        "wall_duration": wall_duration,
+        "status": "rendering", "elapsed_sec": 0, "total_sec": duration, **estimates,
     })
 
 
@@ -269,25 +301,34 @@ async def handle_hud_progress(request: web.Request) -> web.Response:
     if not task:
         return web.json_response({"status": "idle", "elapsed_sec": 0, "total_sec": 0})
 
+    duration = task["end"] - task["start"]
+    if task.get("error"):
+        return web.json_response({"status": "error", "error": task["error"],
+                                  "elapsed_sec": 0, "total_sec": duration})
+
     # Read status from the status file written by the render script
-    status_data = _read_status_file(task["status_file"])
-    if status_data:
-        # If subprocess says complete, verify the file exists
-        if status_data.get("status") == "complete":
-            output_path = Path(task["output"])
-            if output_path.exists() and output_path.stat().st_size > 1000:
-                return web.json_response(status_data)
-            else:
-                status_data["status"] = "error"
-                status_data["error"] = "Output file missing after render"
+    status_data = _read_status_file(task["status_file"]) or {}
+    state = status_data.get("status")
+    if state == "complete":
+        if Path(task["output"]).is_file():
+            return web.json_response(status_data)
+        return web.json_response({"status": "error", "error": "Output file missing after render",
+                                  "elapsed_sec": 0, "total_sec": duration})
+    if state == "error":
         return web.json_response(status_data)
 
-    # No status file yet — check if process is still running
-    proc = task.get("proc")
-    if proc and proc.returncode is not None:
-        return web.json_response({"status": "error", "error": "Render process exited unexpectedly"})
+    proc = task["proc"]
+    if proc is not None and proc.returncode is not None:
+        error = f"Render process exited unexpectedly (code {proc.returncode})"
+        tail = _stderr_tail(task["log"])
+        if tail:
+            error += f": {tail}"
+        return web.json_response({"status": "error", "error": error,
+                                  "elapsed_sec": status_data.get("elapsed_sec", 0),
+                                  "total_sec": duration})
 
-    duration = task["end"] - task["start"]
+    if state == "rendering":
+        return web.json_response(status_data)
     return web.json_response({"status": "rendering", "elapsed_sec": 0, "total_sec": duration})
 
 
@@ -295,7 +336,7 @@ async def handle_hud_render_preview(request: web.Request) -> web.StreamResponse:
     """GET /v1/route/{routeName}/hud/preview — MJPEG stream of live render progress.
 
     Streams the latest rendered frame as MJPEG while the headless renderer runs.
-    The renderer writes preview.jpg to the hud_cache dir every ~250ms.
+    The renderer rewrites preview.jpg in the hud_cache dir every 10th frame.
     """
     import asyncio
 
@@ -354,229 +395,44 @@ async def handle_hud_render_preview(request: web.Request) -> web.StreamResponse:
 
 
 async def handle_hud_cancel(request: web.Request) -> web.Response:
-    """POST /v1/route/{routeName}/hud/cancel — abort a running HUD video render."""
+    """POST /v1/route/{routeName}/hud/cancel — abort a running HUD video render.
+
+    A finished render stays in the cache.
+    """
     route_name = resolve_route_name(request)
     store = request.app["store"]
     route = store.get_route(route_name)
     fullname = route["fullname"] if route else route_name
     task = _hud_prerender_tasks.get(fullname)
-    if not task:
-        # No active task — still verify UI is running (may have been orphaned)
-        asyncio.create_task(_ensure_manager())
+    if not task or not _task_running(task):
+        _hud_prerender_tasks.pop(fullname, None)
         return web.json_response({"status": "idle"})
 
-    proc = task.get("proc")
-    if proc and proc.returncode is None:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        # Wait for process to exit so its finally block can run
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=10)
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        logger.info("HUD render cancelled for %s", fullname)
-
-    # Clean up status file, cached output, and render HLS temp dir
-    try:
-        sf = Path(task["status_file"])
-        if sf.exists():
-            sf.unlink()
-        out = Path(task["output"])
-        if out.exists():
-            out.unlink()
-        if RENDER_HLS_DIR.exists():
-            import shutil
-            shutil.rmtree(RENDER_HLS_DIR, ignore_errors=True)
-    except Exception:
-        pass
-
+    task["cancelled"] = True
     del _hud_prerender_tasks[fullname]
-
-    # Verify production UI is restored (non-blocking — runs in background)
-    asyncio.create_task(_ensure_manager())
+    await _stop_render(task)
+    _remove_render_files(task, "partial", "status_file", "log")
+    logger.info("HUD render cancelled for %s", fullname)
 
     return web.json_response({"status": "cancelled"})
 
 
 async def handle_hud_video(request: web.Request) -> web.Response:
-    """GET /v1/route/{routeName}/hud/video — serve the rendered HUD MP4."""
-    route_name = resolve_route_name(request)
-    store = request.app["store"]
-    route = store.get_route(route_name)
-    fullname = route["fullname"] if route else route_name
+    """GET /v1/route/{routeName}/hud/video?start=&end= — serve the finished HUD MP4 for that range."""
+    route_name, route, store = get_route_or_404(request)
+    try:
+        start_sec, end_sec = _parse_range(request.query["start"], request.query["end"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return error_response("start and end (seconds) are required")
 
-    task = _hud_prerender_tasks.get(fullname)
-    if not task:
-        raise web.HTTPNotFound(text=json.dumps({"error": "No HUD render for this route"}))
-
-    output_path = Path(task["output"])
-    if not output_path.exists() or output_path.stat().st_size < 1000:
-        raise web.HTTPNotFound(text=json.dumps({"error": "HUD video not ready"}))
+    output_path = _hud_cache_path(route["fullname"], start_sec, end_sec)
+    if not output_path.is_file():
+        return error_response("No finished HUD render for this range", 404)
 
     return web.FileResponse(
         output_path,
         headers={
             "Content-Type": "video/mp4",
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": "no-cache",
         },
     )
-
-
-# ─── Screencast: play fcamera on C3 screen ───────────────────────────
-
-SCREENCAST_SCRIPT = Path(__file__).parent.parent / "screencast.py"
-SCREENCAST_CONTROL_PORT = 8090
-
-# Module-level state for the screencast subprocess
-_screencast_proc: subprocess.Popen | None = None
-
-
-def _send_screencast_cmd(cmd: str):
-    """Send a UDP control command to the screencast process."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.sendto(cmd.encode(), ("127.0.0.1", SCREENCAST_CONTROL_PORT))
-    finally:
-        sock.close()
-
-
-def _screencast_alive() -> bool:
-    global _screencast_proc
-    return _screencast_proc is not None and _screencast_proc.poll() is None
-
-
-async def handle_screencast_start(request: web.Request) -> web.Response:
-    """POST /v1/screencast/start — play fcamera on C3 screen.
-
-    Body: {"route": "local_id", "time": 123.4}
-    """
-    global _screencast_proc
-
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-
-    route_name = body.get("route", "")
-    if not route_name:
-        raise web.HTTPBadRequest(text=json.dumps({"error": "Missing route"}))
-
-    route_name = route_name.replace("|", "/")
-    store = request.app["store"]
-    route = store.get_route(route_name)
-    if not route:
-        raise web.HTTPNotFound(text=json.dumps({"error": f"Route {route_name} not found"}))
-
-    t = float(body.get("time", 0))
-    segment = int(t // 60)
-    offset = t % 60
-    local_id = route["_local_id"]
-
-    if _screencast_alive():
-        # Already running — just send seek command
-        _send_screencast_cmd(f"PLAY {local_id} {segment} {offset:.2f}")
-        return web.json_response({"status": "playing", "route": local_id, "time": t})
-
-    # Launch screencast process
-    python_bin = PYTHON_BIN if os.path.isfile(PYTHON_BIN) else "python3"
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(OPENPILOT_DIR)
-    env["PATH"] = "/usr/local/venv/bin:/usr/local/bin:/usr/bin:/bin"
-
-    _screencast_proc = subprocess.Popen(
-        [python_bin, str(SCREENCAST_SCRIPT)],
-        env=env,
-        stdout=open("/tmp/screencast.log", "w"),
-        stderr=subprocess.STDOUT,
-    )
-
-    # Wait for screencast to stop production UI and start listening (~4s)
-    await asyncio.sleep(4)
-
-    if not _screencast_alive():
-        return web.json_response({"status": "error", "error": "Screencast process failed to start"}, status=500)
-
-    # Send the initial PLAY command
-    _send_screencast_cmd(f"PLAY {local_id} {segment} {offset:.2f}")
-
-    return web.json_response({"status": "playing", "route": local_id, "time": t})
-
-
-async def handle_screencast_seek(request: web.Request) -> web.Response:
-    """POST /v1/screencast/seek — seek to time in current screencast.
-
-    Body: {"route": "local_id", "time": 123.4}
-    """
-    if not _screencast_alive():
-        return web.json_response({"status": "idle"})
-
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-
-    route_name = body.get("route", "")
-    t = float(body.get("time", 0))
-    segment = int(t // 60)
-    offset = t % 60
-
-    # Resolve local_id
-    if route_name:
-        route_name = route_name.replace("|", "/")
-        store = request.app["store"]
-        route = store.get_route(route_name)
-        local_id = route["_local_id"] if route else route_name
-    else:
-        local_id = ""
-
-    if local_id:
-        _send_screencast_cmd(f"PLAY {local_id} {segment} {offset:.2f}")
-    else:
-        _send_screencast_cmd(f"PLAY _ {segment} {offset:.2f}")
-
-    return web.json_response({"status": "playing", "time": t})
-
-
-async def handle_screencast_pause(request: web.Request) -> web.Response:
-    """POST /v1/screencast/pause"""
-    if _screencast_alive():
-        _send_screencast_cmd("PAUSE")
-    return web.json_response({"status": "paused"})
-
-
-async def handle_screencast_resume(request: web.Request) -> web.Response:
-    """POST /v1/screencast/resume"""
-    if _screencast_alive():
-        _send_screencast_cmd("RESUME")
-    return web.json_response({"status": "playing"})
-
-
-async def handle_screencast_stop(request: web.Request) -> web.Response:
-    """POST /v1/screencast/stop — stop screencast and restore production UI."""
-    global _screencast_proc
-
-    if _screencast_alive():
-        _send_screencast_cmd("STOP")
-        try:
-            _screencast_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _screencast_proc.kill()
-        _screencast_proc = None
-    else:
-        # Process already dead — make sure production UI is restored
-        _screencast_proc = None
-        asyncio.create_task(_ensure_manager())
-
-    return web.json_response({"status": "idle"})
-
-
-async def handle_screencast_status(request: web.Request) -> web.Response:
-    """GET /v1/screencast/status"""
-    if _screencast_alive():
-        return web.json_response({"status": "playing"})
-    return web.json_response({"status": "idle"})

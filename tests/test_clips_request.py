@@ -2,6 +2,7 @@
 import pytest
 from pathlib import Path
 import clips
+from storage_management import thresholds_for_total
 from clips import (ClipStore, ClipRequestError, available_ranges, clamp_window,
                    collect_inputs, check_admission, build_requests)
 
@@ -29,6 +30,8 @@ def world(tmp_path, monkeypatch):
     cs = ClipStore(str(tmp_path / "cod_clips"))
     monkeypatch.setattr(clips, "segment_frame_count", lambda path: 1200)     # full 60 s segments
     monkeypatch.setattr(clips, "_free_bytes", lambda store: 100 * 1024**3)
+    monkeypatch.setattr(clips, "cleanup_thresholds",          # a 64 GiB disk, not the host's
+                        lambda store: thresholds_for_total(64 * 1024**3))
     monkeypatch.setattr(clips, "provenance", lambda *a, **k: {"wall_start_epoch": None, "gps": None})
     return route, store, cs
 
@@ -36,7 +39,8 @@ def test_available_ranges_merges_consecutive_segments(world):
     route, *_ = world
     assert available_ranges(route) == {"road": [[0, 180]], "wide": [[0, 180]]}
 
-def test_available_ranges_splits_on_gap(tmp_path):
+def test_available_ranges_splits_on_gap(tmp_path, monkeypatch):
+    monkeypatch.setattr(clips, "segment_frame_count", lambda path: 1200)     # full 60 s last segment
     route = _route(tmp_path, segs=(0, 2))
     assert available_ranges(route)["road"] == [[0, 60], [120, 180]]
 

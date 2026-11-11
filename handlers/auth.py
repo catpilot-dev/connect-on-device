@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import time
 
 from aiohttp import web
 
@@ -34,12 +33,9 @@ async def handle_auth(request: web.Request) -> web.Response:
 
 def _device_dict(store) -> dict:
     # Find device_type from most recent enriched route
-    device_type = None
-    for meta in store._metadata.values():
-        dt = meta.get("device_type")
-        if dt:
-            device_type = dt
-            break
+    typed = {lid: meta["device_type"] for lid, meta in list(store._metadata.items())
+             if meta.get("device_type")}
+    device_type = typed[max(typed, key=_route_counter)] if typed else None
 
     DEVICE_TYPE_MAP = {"tici": "three", "tize": "threex", "mici": "four"}
 
@@ -143,8 +139,8 @@ async def handle_device_info(request: web.Request) -> web.Response:
 
 async def handle_device_is_onroad(request: web.Request) -> web.Response:
     """GET /v1/device/isOnroad — check if vehicle is currently driving."""
-    val = read_param("IsOnroad")
-    return web.json_response({"isOnroad": val == "1"})
+    from handlers.middleware import is_onroad
+    return web.json_response({"isOnroad": is_onroad()})
 
 
 async def handle_device_reboot(request: web.Request) -> web.Response:

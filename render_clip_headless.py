@@ -17,10 +17,9 @@ import json
 import os
 import sys
 import signal
-import time
 from pathlib import Path
 
-from config import FFMPEG_BIN, OPENPILOT_DIR, PYTHON_BIN
+from config import OPENPILOT_DIR
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
@@ -130,8 +129,6 @@ def _patch_plugin_bus_for_replay():
     plugin_bus.PluginSub = ReplayPluginSub
     print("Patched PluginSub for replay (reads from SubMaster pluginBusLog)", file=sys.stderr)
 
-    # Blocking recorder patch is applied in main() where args are in scope
-
 
 def _force_camera_texture_path():
     """Make the road camera view use texture copies instead of EGL images.
@@ -151,9 +148,65 @@ def _force_camera_texture_path():
     hw.COMMA_HARDWARE = False
 
 
-def main():
+def _register_plugin_hooks(hooks, plugins_dir: str):
+    """Register the onroad-rendering hooks of the plugins in plugins_dir.
+
+    Only hooks needed for onroad rendering are registered. Skipped: hooks that
+    override stock UI values (rlog data is correct) and settings/home hooks
+    (not visible during recording).
+    """
+    _ALLOW_HOOKS = {
+        "ui.state_subscriptions",   # adds pluginBusLog to SubMaster
+        "ui.state_tick",            # updates plugin state each frame
+        "ui.render_overlay",        # draws plugin visuals (speed sign, etc.)
+        "ui.onroad_exp_button",     # experiment button
+    }
+    # screen_capture grabs the same render texture as our own recorder
+    _SKIP_PLUGINS = {"screen_capture"}
+
+    # The first hooks.run() otherwise lazy-loads every enabled plugin
+    # (catpilot hooks._ensure_loaded), bypassing this allow-list and
+    # registering the allowed hooks a second time from another module instance.
+    hooks._loaded = True
+
+    for _pname in sorted(os.listdir(plugins_dir)):
+        _pj = os.path.join(plugins_dir, _pname, "plugin.json")
+        if not os.path.isfile(_pj):
+            continue
+        try:
+            _pdata = json.load(open(_pj))
+            _hooks = {h: i for h, i in _pdata.get("hooks", {}).items() if h in _ALLOW_HOOKS}
+            if not _hooks or _pname in _SKIP_PLUGINS:
+                continue
+            # As registry.load_plugin does: hook modules import their siblings
+            # by bare name (ui_mod's on_exp_button imports exp_button).
+            _pdir = os.path.join(plugins_dir, _pname)
+            if _pdir not in sys.path:
+                sys.path.insert(0, _pdir)
+            for _hname, _hinfo in _hooks.items():
+                _mod = __import__(f"{_pname}.{_hinfo['module']}", fromlist=[_hinfo["function"]])
+                _fn = getattr(_mod, _hinfo["function"])
+                _pri = _hinfo.get("priority", 50)
+                hooks.register(_hname, _pname, _fn, _pri)
+        except Exception as _e:
+            print(f"Warning: plugin {_pname} hook load failed: {_e}", file=sys.stderr)
+
+
+def _partial_output(output: str) -> str:
+    """Where the recorder writes until the video is finished (handlers/hud.py
+    _partial_path must agree). Keeps .mp4 last: setup_env forces that suffix."""
+    return str(Path(output).with_suffix(".partial.mp4"))
+
+
+def _exit_reason(e: BaseException) -> str:
+    if isinstance(e, SystemExit):
+        return e.code if isinstance(e.code, str) else f"Render exited (code {e.code})"
+    return str(e) or type(e).__name__
+
+
+def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Render openpilot HUD video (headless EGL)")
-    parser.add_argument("--route-name", required=True)
+    parser.add_argument("--route-name", default=None, help="Unused; screenshot_worker.py still passes it")
     parser.add_argument("--local-id", required=True)
     parser.add_argument("--dongle-id", required=True)
     parser.add_argument("--data-dir", required=True)
@@ -163,14 +216,11 @@ def main():
                         help="Route-offset seconds — render a single frame and write a PNG to --output")
     parser.add_argument("--output", required=True)
     parser.add_argument("--status-file", required=True)
-    parser.add_argument("--fps", type=int, default=20)
-    parser.add_argument("--scale", default=None)
-    parser.add_argument("--route-date", default="")
-    parser.add_argument("--op-version", default="")
-    parser.add_argument("--op-branch", default="")
-    parser.add_argument("--op-commit", default="")
-    parser.add_argument("--car-fingerprint", default="")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main():
+    args = _parse_args()
 
     shot_mode = args.screenshot_at is not None
     if shot_mode:
@@ -212,6 +262,7 @@ def main():
     symlink_dir = create_symlink_dir(args.data_dir, args.local_id, args.dongle_id, max_seg + 1)
 
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
+    record_output = args.output if shot_mode else _partial_output(args.output)
 
     try:
         write_status(args.status_file, {
@@ -232,7 +283,9 @@ def main():
             os.environ["BIG"] = "1"
         else:
             # Set up recording environment (RECORD=1, RECORD_OUTPUT, etc.)
-            setup_env(args.output, big=True, headless=True, duration=int(duration))
+            if os.path.exists(record_output):
+                os.unlink(record_output)
+            setup_env(record_output, big=True, headless=True, duration=int(duration))
 
         # Register plugin hooks — plugins aren't auto-loaded by clip(),
         # only by the full openpilot manager startup.
@@ -241,38 +294,7 @@ def main():
             sys.path.insert(0, "/data/plugins-runtime")
             from openpilot.selfdrive.plugins.hooks import hooks
 
-            # Load all UI plugin hooks from plugin.json files.
-            # Only register hooks needed for onroad rendering.
-            # Skip hooks that override stock UI values (rlog data is correct)
-            # and settings/home hooks (not visible during recording).
-            _ALLOW_HOOKS = {
-                "ui.state_subscriptions",   # adds pluginBusLog to SubMaster
-                "ui.state_tick",            # updates plugin state each frame
-                "ui.render_overlay",        # draws plugin visuals (speed sign, etc.)
-                "ui.onroad_exp_button",     # experiment button
-            }
-            # screen_capture grabs the same render texture as our own recorder
-            _SKIP_PLUGINS = {"screen_capture"}
-
-            import json as _json
-            _plugins_dir = "/data/plugins-runtime"
-            for _pname in sorted(os.listdir(_plugins_dir)):
-                _pj = os.path.join(_plugins_dir, _pname, "plugin.json")
-                if not os.path.isfile(_pj):
-                    continue
-                try:
-                    _pdata = _json.load(open(_pj))
-                    for _hname, _hinfo in _pdata.get("hooks", {}).items():
-                        if _hname not in _ALLOW_HOOKS:
-                            continue
-                        if _pname in _SKIP_PLUGINS:
-                            continue
-                        _mod = __import__(f"{_pname}.{_hinfo['module']}", fromlist=[_hinfo["function"]])
-                        _fn = getattr(_mod, _hinfo["function"])
-                        _pri = _hinfo.get("priority", 50)
-                        hooks.register(_hname, _pname, _fn, _pri)
-                except Exception as _e:
-                    print(f"Warning: plugin {_pname} hook load failed: {_e}", file=sys.stderr)
+            _register_plugin_hooks(hooks, "/data/plugins-runtime")
 
             print(f"Registered {sum(len(v) for v in hooks._hooks.values())} plugin hooks", file=sys.stderr)
 
@@ -340,7 +362,6 @@ def main():
                     if frame_num % 10 == 0:
                         try:
                             from PIL import Image as PILImage
-                            import io
                             preview = rl.load_image_from_texture(rt.texture)
                             rl.image_flip_vertical(preview)
                             w, h = preview.width, preview.height
@@ -377,7 +398,7 @@ def main():
 
         clip(
             route=route,
-            output=args.output,
+            output=record_output,
             start=int(args.start),
             end=int(args.end),
             headless=True,
@@ -389,8 +410,10 @@ def main():
         )
 
         # Verify output
-        if os.path.isfile(args.output) and os.path.getsize(args.output) > 1000:
-            output_kb = os.path.getsize(args.output) / 1024
+        if os.path.isfile(record_output) and os.path.getsize(record_output) > 1000:
+            output_kb = os.path.getsize(record_output) / 1024
+            if record_output != args.output:
+                os.replace(record_output, args.output)
             write_status(args.status_file, {
                 "status": "complete",
                 "output": args.output,
@@ -399,14 +422,19 @@ def main():
             })
             print(f"Render complete: {args.output} ({output_kb:.0f}KB)", file=sys.stderr)
         else:
-            write_status(args.status_file, {
-                "status": "error",
-                "error": "Output file missing or too small",
-            })
-            sys.exit(1)
+            raise RuntimeError("Output file missing or too small")
 
-    except Exception as e:
-        write_status(args.status_file, {"status": "error", "error": str(e)})
+    # BaseException: clip()'s sys.exit(1), SIGTERM (SystemExit) and Ctrl-C
+    # must not leave the status at "recording".
+    except BaseException as e:
+        if record_output != args.output:
+            try:
+                os.unlink(record_output)
+            except OSError:
+                pass
+        write_status(args.status_file, {"status": "error", "error": _exit_reason(e)})
+        if not isinstance(e, Exception):
+            raise
         print(f"Render error: {e}", file=sys.stderr)
         import traceback
         traceback.print_exc()

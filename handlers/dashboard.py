@@ -4,12 +4,13 @@ import asyncio
 import json
 import logging
 import threading
-from pathlib import Path
 
 from aiohttp import web
 
 from handler_helpers import error_response, resolve_route_name
-from log_parser import extract_dashboard_telemetry
+from log_parser import (dashboard_commands, dashboard_sample, dashboard_voltage,
+                        extract_dashboard_telemetry)
+from route_helpers import _parse_segments
 
 logger = logging.getLogger("connect.dashboard")
 
@@ -29,15 +30,7 @@ async def handle_dashboard_telemetry(request):
     if not route:
         return error_response(f"Route {route_name} not found", 404)
 
-    # Parse segment specification
-    seg_nums = []
-    for part in seg_str.split(","):
-        part = part.strip()
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            seg_nums.extend(range(int(lo), int(hi) + 1))
-        else:
-            seg_nums.append(int(part))
+    seg_nums = _parse_segments(seg_str, route["maxqlog"])
 
     # Resolve local_id for filesystem paths (dirs are {local_id}--{seg})
     local_id = store.get_local_id(route_name)
@@ -47,7 +40,7 @@ async def handle_dashboard_telemetry(request):
     # Find log paths for requested segments (prefer qlog for speed)
     data_dir = store.data_dir
     seg_log_pairs = []  # [(seg_num, path), ...]
-    for seg in sorted(seg_nums):
+    for seg in seg_nums:
         seg_dir = data_dir / f"{local_id}--{seg}"
         for name in ("qlog.zst", "qlog", "rlog.zst", "rlog"):
             p = seg_dir / name
@@ -65,6 +58,15 @@ async def handle_dashboard_telemetry(request):
     return web.json_response(samples)
 
 
+def _live_sample(sm) -> dict:
+    """Build one dashboard sample from a SubMaster's latest messages."""
+    steer_cmd, accel_cmd = dashboard_commands(sm["carControl"])
+    sd = sm["selfdriveState"]
+    return dashboard_sample(
+        sm.logMonoTime["carState"] / 1e9, sm["carState"], steer_cmd, accel_cmd,
+        str(sd.state), bool(sd.enabled), dashboard_voltage(sm["peripheralState"]))
+
+
 def _sm_poller(latest, stop_event):
     """Background thread: poll cereal SubMaster and stash latest telemetry dict.
 
@@ -76,6 +78,7 @@ def _sm_poller(latest, stop_event):
     sm = messaging.SubMaster([
         "carState", "carControl", "selfdriveState", "peripheralState",
     ])
+    failing = False
 
     while not stop_event.is_set():
         sm.update(200)  # blocks up to 200ms — safe in this thread
@@ -83,27 +86,37 @@ def _sm_poller(latest, stop_event):
         if not sm.updated["carState"]:
             continue
 
-        cs = sm["carState"]
-        cc = sm["carControl"]
-        sd = sm["selfdriveState"]
-        ps = sm["peripheralState"]
+        # A message this code cannot read must not end the thread: the socket
+        # would stay open and silent. Log the first failure of a run, skip it.
+        try:
+            latest["msg"] = _live_sample(sm)
+            failing = False
+        except Exception:
+            if not failing:
+                logger.warning("Dashboard live sample failed", exc_info=True)
+            failing = True
 
-        latest["msg"] = {
-            "t": round(sm.logMonoTime["carState"] / 1e9, 3),
-            "coolantTemp": round(float(getattr(cs, "coolantTemp", 0)), 1),
-            "oilTemp": round(float(getattr(cs, "oilTemp", 0)), 1),
-            "vEgo": round(float(cs.vEgo), 3),
-            "steeringAngleDeg": round(float(cs.steeringAngleDeg), 2),
-            "gasPressed": bool(cs.gasPressed),
-            "brakePressed": bool(cs.brakePressed),
-            "cruiseSpeed": round(float(cs.cruiseState.speed), 2),
-            "cruiseEnabled": bool(cs.cruiseState.enabled),
-            "steerCmd": round(float(cc.actuators.steer), 4),
-            "accelCmd": round(float(cc.actuators.accel), 4),
-            "sdState": str(sd.state),
-            "sdEnabled": bool(sd.enabled),
-            "voltage": round(float(ps.voltage), 2),
-        }
+
+SEND_INTERVAL_SEC = 0.2  # 5 Hz
+
+
+async def _pause(ws, seconds):
+    """Wait between samples while reading the socket.
+
+    The client never sends data, but its close frame (and pings) only get
+    handled when the socket is read. Unread, the server keeps streaming and
+    the client's close handshake never completes.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while not ws.closed:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return
+        try:
+            await ws.receive(timeout=remaining)
+        except asyncio.TimeoutError:
+            return
 
 
 async def handle_dashboard_ws(request):
@@ -134,7 +147,7 @@ async def handle_dashboard_ws(request):
                 if msg is not None and msg is not last_sent:
                     await ws.send_str(json.dumps(msg))
                     last_sent = msg
-                await asyncio.sleep(0.2)  # 5Hz
+                await _pause(ws, SEND_INTERVAL_SEC)
         finally:
             stop_event.set()
             poller.join(timeout=1)
@@ -163,7 +176,7 @@ async def handle_dashboard_ws(request):
                 "voltage": round(13.8 + 0.3 * math.sin(t / 30), 2),
             }
             await ws.send_str(json.dumps(msg))
-            await asyncio.sleep(0.2)
+            await _pause(ws, SEND_INTERVAL_SEC)
     except Exception as e:
         if not ws.closed:
             logger.warning("Dashboard WebSocket error: %s", e)

@@ -1,6 +1,6 @@
-import json, pytest
-from pathlib import Path
+import pytest
 import clips
+from storage_management import thresholds_for_total
 
 @pytest.fixture
 def clip_app(app, tmp_path, monkeypatch):
@@ -9,6 +9,8 @@ def clip_app(app, tmp_path, monkeypatch):
     app["clips_encoder"] = "encoderd"
     monkeypatch.setattr(clips, "segment_frame_count", lambda path: 1200)
     monkeypatch.setattr(clips, "_free_bytes", lambda store: 100 * 1024**3)
+    monkeypatch.setattr(clips, "cleanup_thresholds",          # a 64 GiB disk, not the host's
+                        lambda store: thresholds_for_total(64 * 1024**3))
     monkeypatch.setattr(clips, "provenance", lambda *a, **k: {"wall_start_epoch": None, "gps": None})
     return app
 

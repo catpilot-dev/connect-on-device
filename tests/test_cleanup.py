@@ -1,10 +1,12 @@
 """Tests for COD storage cleanup — run_cleanup() with mock routes and garbage segments.
 
 Creates fake route directories with real (small) files on disk, then exercises
-all three cleanup phases:
-  Phase 0: Expired recycled routes (>7 days)
-  Phase 1: Normal routes deleted when free < 10GB
-  Phase 2: Emergency — COD-saved routes when free < 5GB
+the cleanup phases:
+  Phase 0:  Expired recycled routes (>7 days)
+  Phase 0b: Aged invalid stubs (>7 days)
+  Phase 1a: Recycle bin reclaimed first when free < 20GB
+  Phase 1:  Normal routes deleted when free < 20GB
+  Phase 2:  Emergency — COD-saved routes when free < 10GB
 """
 
 import json
@@ -20,11 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from route_store import RouteStore
 from storage_management import (
-    EMERGENCY_BYTES,
-    MIN_FREE_BYTES,
-    RECYCLE_TTL,
     _delete_route_from_disk,
-    has_xattr_preserve,
+    preserved_routes,
     run_cleanup,
 )
 
@@ -62,6 +61,13 @@ def _make_store(tmp_path, route_ids, hidden=None, preserved=None, metadata_route
         store._agnos_version = "12.4"
         store.scan(force=True)
     return store
+
+
+def _preserve_xattr_on(*seg_dirs):
+    """Patch the xattr read: these segment dirs carry user.preserve = b"1"."""
+    names = set(seg_dirs)
+    return patch("storage_management._read_preserve_xattr",
+                 side_effect=lambda p: b"1" if os.path.basename(str(p)) in names else None)
 
 
 def _fake_free(bytes_free):
@@ -239,16 +245,15 @@ class TestPhase1aRecycleBinFirst:
         assert order.index("00000005--del0055") < order.index("00000001--valid01")
         assert result["deleted"][0]["reason"] == "recycled_low_storage"
 
-    def test_xattr_preserved_recycled_route_never_purged(self, tmp_path):
-        """A comma-cloud (xattr-preserved) route is never deleted, even from the
-        recycle bin under low storage."""
+    def test_protected_recycled_route_not_purged(self, tmp_path):
+        """A route holding one of the newest five user.preserve segments is
+        kept, even in the recycle bin under low storage."""
         _make_route(tmp_path, "00000005--del0055", num_segments=2)
         two_days_ago = time.time() - 2 * 86400
         store = _make_store(tmp_path, ["00000005--del0055"],
                             hidden={"00000005--del0055": two_days_ago})
 
-        with _fake_free(5 * 1024**3), \
-             patch("storage_management.has_xattr_preserve", return_value=True):
+        with _fake_free(5 * 1024**3), _preserve_xattr_on("00000005--del0055--1"):
             result = run_cleanup(store)
 
         assert not any(d["reason"] == "recycled_low_storage" for d in result["deleted"])
@@ -259,7 +264,8 @@ class TestPhase1aRecycleBinFirst:
 
 class TestPhase1LowStorage:
     def test_deletes_oldest_first_when_low(self, tmp_path):
-        """When free < 20GB, delete oldest normal routes first."""
+        """When free < the phase 1 line (20GB on a 64GB disk), delete oldest
+        normal routes first."""
         # Create 3 routes — counters: 1, 5, 10 (oldest to newest)
         _make_route(tmp_path, "00000001--oldest00")
         _make_route(tmp_path, "00000005--middle00")
@@ -267,13 +273,11 @@ class TestPhase1LowStorage:
 
         store = _make_store(tmp_path, ["00000001--oldest00", "00000005--middle00", "0000000a--newest00"])
 
-        # First call: 15GB free (below 20GB threshold)
-        # After deleting one route, report 25GB so it stops
-        call_count = {"n": 0}
+        # 15GB free (below the 20GB line of a 64GB disk) while the oldest route
+        # is on disk; 25GB once it is gone, so the pass stops there.
+        # (Robust to the number of disk_usage() calls per pass.)
         def fake_usage(path):
-            call_count["n"] += 1
-            if call_count["n"] <= 2:
-                # Initial check + first deletion check
+            if (tmp_path / "00000001--oldest00--0").exists():
                 return type("U", (), {"total": 64 * 1024**3, "used": 49 * 1024**3, "free": 15 * 1024**3})()
             return type("U", (), {"total": 64 * 1024**3, "used": 39 * 1024**3, "free": 25 * 1024**3})()
 
@@ -377,18 +381,15 @@ class TestPhase2Emergency:
         assert "00000001--saved100" in deleted_routes
         assert result["deleted"][0]["reason"] == "emergency"
 
-    def test_emergency_skips_xattr_preserved(self, tmp_path):
-        """Even in emergency, xattr-preserved routes are never deleted by COD."""
+    def test_emergency_skips_protected(self, tmp_path):
+        """Even in emergency, a route holding one of the newest five
+        user.preserve segments is kept."""
         _make_route(tmp_path, "00000001--xattr00")
         _make_route(tmp_path, "00000002--saved200")
 
         store = _make_store(tmp_path,
                             ["00000001--xattr00", "00000002--saved200"],
                             preserved=["00000001--xattr00", "00000002--saved200"])
-
-        # Mock xattr for route 1
-        def fake_xattr_preserve(st, lid):
-            return lid == "00000001--xattr00"
 
         call_count = {"n": 0}
         def fake_usage(path):
@@ -398,7 +399,7 @@ class TestPhase2Emergency:
             return type("U", (), {"total": 64 * 1024**3, "used": 58 * 1024**3, "free": 6 * 1024**3})()
 
         with patch("storage_management.shutil.disk_usage", side_effect=fake_usage), \
-             patch("storage_management.has_xattr_preserve", side_effect=fake_xattr_preserve):
+             _preserve_xattr_on("00000001--xattr00--0"):
             result = run_cleanup(store)
 
         deleted_routes = [d["route"] for d in result["deleted"]]
@@ -409,28 +410,28 @@ class TestPhase2Emergency:
 # ─── xattr helper ─────────────────────────────────────────────────────
 
 class TestXattrPreserve:
-    def test_no_xattr_returns_false(self, tmp_path):
-        """Routes without xattr should return False."""
+    def test_no_xattr_not_protected(self, tmp_path):
+        """Routes without the xattr are not protected."""
         _make_route(tmp_path, "00000001--normal00")
         store = _make_store(tmp_path, ["00000001--normal00"])
-        assert has_xattr_preserve(store, "00000001--normal00") is False
+        assert preserved_routes(store) == set()
 
-    def test_nonexistent_route_returns_false(self, tmp_path):
+    def test_empty_store_protects_nothing(self, tmp_path):
         store = _make_store(tmp_path, [])
-        assert has_xattr_preserve(store, "nonexistent") is False
+        assert preserved_routes(store) == set()
 
     @pytest.mark.skipif(not hasattr(os, "setxattr"), reason="xattr not supported")
-    def test_xattr_set_returns_true(self, tmp_path):
-        """Routes with user.preserve xattr should return True."""
+    def test_real_xattr_protects_route(self, tmp_path):
+        """A real user.preserve = b"1" on a segment dir protects its route."""
         _make_route(tmp_path, "00000001--xattr00")
-        store = _make_store(tmp_path, ["00000001--xattr00"])
-        # Set xattr on first segment dir
+        _make_route(tmp_path, "00000002--plain00")
+        store = _make_store(tmp_path, ["00000001--xattr00", "00000002--plain00"])
         seg_dir = tmp_path / "00000001--xattr00--0"
         try:
             os.setxattr(str(seg_dir), b"user.preserve", b"1")
         except OSError:
             pytest.skip("xattr not supported on this filesystem")
-        assert has_xattr_preserve(store, "00000001--xattr00") is True
+        assert preserved_routes(store) == {"00000001--xattr00"}
 
 
 # ─── _delete_route_from_disk ──────────────────────────────────────────

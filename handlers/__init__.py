@@ -55,12 +55,6 @@ from .hud import (
     handle_hud_render_preview,
     handle_hud_cancel,
     handle_hud_video,
-    handle_screencast_start,
-    handle_screencast_seek,
-    handle_screencast_pause,
-    handle_screencast_resume,
-    handle_screencast_stop,
-    handle_screencast_status,
 )
 
 from .software import (
@@ -70,8 +64,6 @@ from .software import (
     handle_software_install,
     handle_software_branch,
     handle_software_uninstall,
-    handle_software_prepare_plugins,
-    handle_venv_sync,
 )
 
 from .params import (
@@ -149,11 +141,6 @@ from .clips import (
     handle_clips_list,
     handle_clip_serve,
     handle_clip_delete,
-)
-
-from .stubs import (
-    handle_stub_empty_array,
-    handle_stub_error,
 )
 
 from .spa import handle_spa

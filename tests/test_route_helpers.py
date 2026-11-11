@@ -76,7 +76,6 @@ class TestSetRouteUrl:
 
 class TestResolveLocalId:
     def test_found(self, mock_store):
-        from aiohttp import web
         routes = mock_store.scan()
         for fullname in routes:
             req = MagicMock()

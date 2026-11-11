@@ -8,7 +8,9 @@
 #
 # setup_service.sh installs these into the openpilot venv at every boot/deploy,
 # but only when requirements_check.py reports something unmet (so an up-to-date
-# device never touches the network or remounts the read-only rootfs).
+# device never touches the network or remounts the read-only rootfs). A
+# self-update runs the same check on the new release's copy of this file and
+# installs what is unmet before it swaps the release in (handlers/updates.py).
 #
 # aiohttp + its EXCLUSIVE transitive deps are listed. They were removed
 # from openpilot's lock alongside aiohttp, so installing them cannot conflict

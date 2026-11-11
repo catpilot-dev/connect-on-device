@@ -1,12 +1,17 @@
 """Update checking for COD and plugins.
 
-COD:     release-based — compares local VERSION against latest GitHub release.
-Plugins: git-based     — compares HEAD against origin/main.
+COD:     release-based — offers the highest GitHub release on the local
+         VERSION's channel when it is newer than VERSION; apply installs the
+         release's unmet Python requirements before swapping it in.
+Plugins: git-based     — compares HEAD against origin/<branch>, where <branch>
+         is the branch catpilot is on.
 """
 import asyncio
 import logging
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -22,10 +27,11 @@ from config import (COD_DIR, PLUGINS_REPO_DIR as PLUGIN_REPO_DIR, OPENPILOT_DIR,
 
 VERSION_FILE = os.path.join(COD_DIR, 'VERSION')
 GITHUB_REPO = 'catpilot-dev/connect-on-device'
-GITHUB_API = f'https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=30'
+GITHUB_API = f'https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=100'
 
 CACHE_TTL = 600  # 10 minutes
 FETCH_TIMEOUT = 15  # seconds
+PIP_INSTALL_TIMEOUT = 300  # seconds, whole pip run during a self-update
 
 _cache = {"result": None, "timestamp": 0}
 
@@ -55,21 +61,56 @@ def _channel(version):
     return version.split('-', 1)[0]
 
 
+_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)(?:-(\d{4})\.(\d{2})\.(\d{2}))?')
+
+
+def _version_key(version):
+    """Sort key for 'X.Y.Z' or 'X.Y.Z-YYYY.MM.DD'; None if it doesn't parse.
+
+    A bootstrap X.Y.Z sorts below every rolling X.Y.Z-YYYY.MM.DD of the same
+    channel; rolling releases sort by date.
+    """
+    m = _VERSION_RE.fullmatch(version)
+    if not m:
+        return None
+    base = tuple(int(g) for g in m.group(1, 2, 3))
+    if m.group(4) is None:
+        return base, (0,)
+    return base, (1,) + tuple(int(g) for g in m.group(4, 5, 6))
+
+
 def _pick_channel_release(releases, channel):
-    """Newest release on the given channel, or None.
+    """Highest-versioned release on the given channel, or None.
 
     A device must only self-update within its channel: releases for another
     catpilot base (say v0.11.2 while this device runs the v0.11.1 base) are
-    built against different hook contracts and must never be offered. GitHub
-    lists releases newest-first, so the first channel match wins.
+    built against different hook contracts and must never be offered. The pick
+    goes by parsed version, not list position — a pulled or reordered release
+    must not change which one wins. Tags that don't parse are ignored.
     """
+    best, best_key = None, None
     for rel in releases:
         if rel.get('draft') or rel.get('prerelease'):
             continue
         version = _parse_version(rel.get('tag_name', ''))
-        if version and _channel(version) == channel:
-            return rel
-    return None
+        key = _version_key(version)
+        if key is None or _channel(version) != channel:
+            continue
+        if best_key is None or key > best_key:
+            best, best_key = rel, key
+    return best
+
+
+def _is_newer(candidate, local):
+    """True when release version `candidate` should replace `local`.
+
+    Strictly newer by version. A local VERSION that doesn't parse (dev or odd
+    install) can't be compared, so any different release is offered.
+    """
+    local_key = _version_key(local)
+    if local_key is None:
+        return candidate != local
+    return _version_key(candidate) > local_key
 
 
 # ─── COD: GitHub release check ──────────────────────────────────────
@@ -98,23 +139,27 @@ async def _check_cod_release():
         return {'available': False, 'current': local, 'latest': local, 'summary': ''}
 
     latest = _parse_version(data.get('tag_name', ''))
-    available = latest != local
+    available = _is_newer(latest, local)
 
-    # Find the tarball asset (cod-v<version>.tar.gz)
+    # Find the tarball asset (cod-v<version>.tar.gz). GitHub's auto-generated
+    # source tarball (tarball_url) is not the release layout — no built static/,
+    # no rolling VERSION — so it must never be applied.
     download_url = None
-    for asset in data.get('assets', []):
+    for asset in data.get('assets') or []:
         if asset['name'].endswith('.tar.gz'):
             download_url = asset['browser_download_url']
             break
-    # Fallback to GitHub auto-generated source tarball
     if not download_url:
-        download_url = data.get('tarball_url')
+        if available:
+            logger.warning("COD release %s has no .tar.gz release asset; not offering it as an update",
+                           data.get('tag_name', ''))
+        return {'available': False, 'current': local, 'latest': local, 'summary': ''}
 
     return {
         'available': available,
         'current': local,
         'latest': latest,
-        'summary': data.get('body', '').strip()[:500],
+        'summary': (data.get('body') or '').strip()[:500],
         'download_url': download_url,
         'tag': data.get('tag_name', ''),
     }
@@ -242,10 +287,12 @@ async def handle_updates_check(request: web.Request) -> web.Response:
 
 # ─── COD apply: download + extract release ───────────────────────────
 
-async def _apply_cod_update(release_info):
+async def _apply_cod_update(release_info, reasons=None):
     """Download release tarball and extract over COD_DIR.
 
-    Returns True on success.
+    Returns True on success. When the release's Python requirements can't be
+    installed, the update is aborted with the old install intact and, if
+    `reasons` is a list, the cause is appended to it for the API response.
     """
     download_url = release_info.get('download_url')
     if not download_url:
@@ -264,54 +311,217 @@ async def _apply_cod_update(release_info):
         logger.error("COD download error: %s", e)
         return False
 
-    # Extract to a temp dir, then copy over
+    try:
+        await asyncio.get_running_loop().run_in_executor(
+            None, _install_release, tarball_bytes, COD_DIR)
+    except RequirementsError as e:
+        logger.error("COD update aborted: %s", e)
+        if reasons is not None:
+            reasons.append(str(e))
+        return False
+    except Exception:
+        logger.exception("COD update extraction failed")
+        return False
+
+    logger.info("COD update extracted to %s", COD_DIR)
+    return True
+
+
+class RequirementsError(Exception):
+    """The new release's Python requirements could not be installed."""
+
+
+def _run_command(argv, timeout):
+    """Run argv; return (returncode, combined stdout/stderr). Blocking.
+
+    On timeout the process gets SIGTERM first (sudo relays it to pip, which a
+    SIGKILL to sudo would orphan), then SIGKILL; TimeoutExpired is re-raised.
+    """
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        raise
+    return proc.returncode, (out or b'').decode(errors='replace')
+
+
+def _unmet_requirements(path):
+    """requirements.txt entries this interpreter's environment doesn't satisfy.
+
+    The check setup_service.sh runs at boot. If the checker itself can't run,
+    that counts as unmet — boot does the same — and pip gets to decide.
+    """
+    try:
+        import requirements_check
+        return requirements_check.unmet(path)
+    except Exception as e:
+        return [f"requirements check failed: {e}"]
+
+
+def _rootfs_readonly():
+    try:
+        rc, out = _run_command(['findmnt', '-no', 'OPTIONS', '/'], 10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return rc == 0 and 'ro' in out.strip().split(',')
+
+
+def _pip_install(requirements_path):
+    """Install requirements_path the way setup_service.sh does at boot.
+
+    Same pip invocation, into the interpreter this server runs under (the
+    one the re-exec will use); / is remounted rw only for the duration if it
+    was read-only. Blocking. Raises RequirementsError on failure or timeout.
+    """
+    argv = ['sudo', '-n', sys.executable, '-m', 'pip', 'install',
+            '--disable-pip-version-check', '--root-user-action=ignore',
+            '--no-cache-dir', '--timeout', '10', '--retries', '1',
+            '-r', requirements_path]
+    was_ro = _rootfs_readonly()
+    if was_ro:
+        try:
+            _run_command(['sudo', '-n', 'mount', '-o', 'remount,rw', '/'], 30)
+        except (OSError, subprocess.SubprocessError):
+            logger.warning("COD update: could not remount / rw for pip")
+    try:
+        rc, out = _run_command(argv, PIP_INSTALL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RequirementsError(
+            f"could not install its Python requirements: pip timed out after "
+            f"{PIP_INSTALL_TIMEOUT}s") from None
+    except OSError as e:
+        raise RequirementsError(f"could not install its Python requirements: {e}") from None
+    finally:
+        if was_ro:
+            try:
+                _run_command(['sudo', '-n', 'mount', '-o', 'remount,ro', '/'], 30)
+            except (OSError, subprocess.SubprocessError):
+                logger.warning("COD update: could not remount / ro after pip")
+    if out.strip():
+        logger.info("COD update pip output:\n%s", out.strip()[-4000:])
+    if rc != 0:
+        tail = out.strip()[-300:]
+        raise RequirementsError(
+            f"could not install its Python requirements (pip exit {rc})"
+            + (f": {tail}" if tail else ''))
+
+
+def _ensure_requirements(release_dir):
+    """Install the release's unmet requirements, if any. Blocking.
+
+    A release without requirements.txt (older layouts) is left as it was.
+    Raises RequirementsError when pip fails.
+    """
+    path = os.path.join(release_dir, 'requirements.txt')
+    if not os.path.isfile(path):
+        return
+    missing = _unmet_requirements(path)
+    if not missing:
+        return
+    logger.info("COD update: installing unmet requirements: %s", '; '.join(missing))
+    _pip_install(path)
+
+
+def _remove_path(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def _install_release(tarball_bytes, cod_dir):
+    """Extract a release tarball and swap its top-level items into cod_dir.
+
+    Blocking; run in an executor. Every item is first copied next to its
+    destination (same filesystem), then swapped in by rename. The replaced
+    items are kept until all swaps succeeded and are put back if any step
+    fails, so an error partway (ENOSPC, ...) cannot leave COD unimportable.
+    Raises on failure.
+    """
     staging = tempfile.mkdtemp(prefix='cod_update_')
+    staged = []    # (new, dst)
+    swapped = []   # [dst, old or None, new_installed]
     try:
         tarball_path = os.path.join(staging, 'release.tar.gz')
         with open(tarball_path, 'wb') as f:
             f.write(tarball_bytes)
 
+        extract_dir = os.path.join(staging, 'extract')
         with tarfile.open(tarball_path, 'r:gz') as tar:
-            tar.extractall(staging)
+            tar.extractall(extract_dir, filter='data')
 
-        # GitHub tarballs extract to a subdirectory (e.g., catpilot-dev-connect-on-device-abc1234/)
-        # Custom release assets may extract directly. Find the right root.
+        # Release assets extract to a single connect-on-device/ directory;
+        # a flat tarball is accepted too. Find the right root.
         extracted_dirs = [
-            d for d in os.listdir(staging)
-            if os.path.isdir(os.path.join(staging, d))
+            d for d in os.listdir(extract_dir)
+            if os.path.isdir(os.path.join(extract_dir, d))
         ]
         if len(extracted_dirs) == 1:
-            src = os.path.join(staging, extracted_dirs[0])
+            src = os.path.join(extract_dir, extracted_dirs[0])
         else:
-            src = staging
+            src = extract_dir
 
-        # Copy everything the release ships (handlers/, static/, root modules,
-        # VERSION, ...). A fixed whitelist here once made rolling updates
-        # half-apply: a release touching server.py would bump VERSION while
-        # leaving the old code running. Device-local state not present in the
-        # tarball is untouched.
+        # The new code must be importable when the server re-execs, and pip
+        # otherwise only runs at boot — so install what it needs now, before
+        # anything in cod_dir is touched. Raises RequirementsError to abort.
+        _ensure_requirements(src)
+
+        # Replace everything the release ships (handlers/, static/, root
+        # modules, VERSION, ...). A fixed whitelist here once made rolling
+        # updates half-apply: a release touching server.py would bump VERSION
+        # while leaving the old code running. Device-local state not present
+        # in the tarball is untouched.
         for item in os.listdir(src):
             src_item = os.path.join(src, item)
-            dst_item = os.path.join(COD_DIR, item)
-            if os.path.isdir(src_item):
-                if os.path.exists(dst_item):
-                    shutil.rmtree(dst_item)
-                shutil.copytree(src_item, dst_item)
+            new = os.path.join(cod_dir, f'.{item}.cod-new')
+            _remove_path(new)
+            staged.append((new, os.path.join(cod_dir, item)))
+            if os.path.isdir(src_item) and not os.path.islink(src_item):
+                shutil.copytree(src_item, new, symlinks=True)
             else:
-                shutil.copy2(src_item, dst_item)
+                shutil.copy2(src_item, new, follow_symlinks=False)
 
-        # Copy Python files at root level
-        for f in os.listdir(src):
-            if f.endswith('.py'):
-                shutil.copy2(os.path.join(src, f), os.path.join(COD_DIR, f))
-
-        logger.info("COD update extracted to %s", COD_DIR)
-        return True
-
-    except Exception:
-        logger.exception("COD update extraction failed")
-        return False
+        for new, dst in staged:
+            old = os.path.join(cod_dir, f'.{os.path.basename(dst)}.cod-old')
+            _remove_path(old)
+            if os.path.lexists(dst):
+                os.rename(dst, old)
+            else:
+                old = None
+            entry = [dst, old, False]
+            swapped.append(entry)
+            os.rename(new, dst)
+            entry[2] = True
+    except BaseException:
+        for dst, old, new_installed in reversed(swapped):
+            try:
+                if new_installed:
+                    _remove_path(dst)
+                if old:
+                    os.rename(old, dst)
+            except OSError:
+                logger.exception("COD update rollback: could not restore %s", dst)
+        raise
+    else:
+        for _, old, _ in swapped:
+            if old:
+                try:
+                    _remove_path(old)
+                except OSError:
+                    logger.warning("COD update: could not remove %s", old)
     finally:
+        for new, _ in staged:
+            try:
+                _remove_path(new)
+            except OSError:
+                pass
         shutil.rmtree(staging, ignore_errors=True)
 
 
@@ -360,6 +570,7 @@ async def handle_updates_apply(request: web.Request) -> web.Response:
     cod_updated = False
     plugins_updated = False
     reboot_required = False
+    errors = []
 
     # Use internal cache (includes download_url) if fresh, otherwise re-check
     now = time.time()
@@ -372,7 +583,12 @@ async def handle_updates_apply(request: web.Request) -> web.Response:
 
     # Update COD via release download
     if status.get('cod') and status['cod'].get('available'):
-        cod_updated = await _apply_cod_update(status['cod'])
+        reasons = []
+        cod_updated = await _apply_cod_update(status['cod'], reasons=reasons)
+        if not cod_updated:
+            why = f": {reasons[0]}" if reasons else ''
+            errors.append(f"COD update to {status['cod'].get('latest', '?')} failed{why}; "
+                          "the installed version was kept (see COD log)")
 
     # Update plugins via git
     if status.get('plugins') and status['plugins'].get('available'):
@@ -382,7 +598,9 @@ async def handle_updates_apply(request: web.Request) -> web.Response:
             reboot_required = result.get('changed', False)
             logger.info("Plugins updated (reboot_required=%s)", reboot_required)
         else:
-            logger.error("Plugin update failed: %s", result.get('error', ''))
+            detail = (result.get('error') or '').strip()
+            logger.error("Plugin update failed: %s", detail)
+            errors.append("Plugin update failed" + (f": {detail[-500:]}" if detail else ''))
 
     # Clear cache
     _cache["result"] = None
@@ -392,12 +610,16 @@ async def handle_updates_apply(request: web.Request) -> web.Response:
     if cod_updated:
         asyncio.get_event_loop().call_later(3, _restart_server)
 
-    return web.json_response({
-        'status': 'ok',
+    body = {
+        'status': 'error' if errors else 'ok',
         'cod_updated': cod_updated,
         'plugins_updated': plugins_updated,
         'reboot_required': reboot_required,
-    })
+    }
+    if errors:
+        body['error'] = '; '.join(errors)
+        return web.json_response(body, status=500)
+    return web.json_response(body)
 
 
 def _restart_server():

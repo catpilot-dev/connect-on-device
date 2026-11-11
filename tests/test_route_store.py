@@ -6,12 +6,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from route_store import RouteStore, _route_counter, CACHE_TTL
+from route_store import RouteStore, _route_counter
 
 
 # ─── _route_counter ──────────────────────────────────────────────────
@@ -887,12 +886,11 @@ class TestDriveStatsEndpoint:
 
         # GET serves the cached aggregate with NO wall clock
         get_req_store = store
-        import handlers.auth as auth_mod
         from unittest.mock import MagicMock
         greq = MagicMock()
         greq.app = {"store": store}
         greq.match_info = {"dongleId": "d"}
-        with patch("handlers.auth.time.time", return_value=0.0):
+        with patch("time.time", return_value=0.0):
             gresp = asyncio.run(handle_device_stats(greq))
         payload = json.loads(gresp.body.decode())
         assert payload["all"]["engaged_m"] == 8_000

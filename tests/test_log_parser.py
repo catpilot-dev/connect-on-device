@@ -264,7 +264,7 @@ class TestExtractFrameTimes:
     roadCameraState -> narrowRoadCameraState, roadEncodeIdx -> narrowRoadEncodeIdx."""
 
     def _patch(self, monkeypatch, events):
-        monkeypatch.setattr(log_parser, "_iter_log_full", lambda path: iter(events))
+        monkeypatch.setattr(log_parser, "_iter_log", lambda path: iter(events))
 
     @staticmethod
     def _cam(frame_id, sof_s):

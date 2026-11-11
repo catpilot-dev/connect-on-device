@@ -2,14 +2,17 @@
 
 List, serve, and delete screen captures from /data/media/screenshots/.
 
-HUD screenshots are saved by the screen_capture plugin with filename
-capture_YYYYMMDD_HHMMSS.png. For bookmark export, we match by parsing
-the filename timestamp (C3 clock may be unreliable, but the plugin
-and rlog use the same clock, so relative matching works).
+Captures are named capture_YYYYMMDD_HHMMSS.png. The screen_capture plugin
+saves offroad ones named in device-local time; screenshot_worker renders
+onroad taps afterwards and names them in the drive location's local time,
+recording each file's exact tap epoch in the route's hud_capture_state.
+That recorded epoch (_state_epoch_map) is the source of truth for listing
+order and for bookmark matching (/v1/screenshots/at); parsing the filename
+is only the fallback for plugin-saved captures, which have no recorded epoch.
 """
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 
 from aiohttp import web
 

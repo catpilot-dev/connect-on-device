@@ -10,6 +10,8 @@ The browser Canvas just draws pre-projected polygons — no projection math in J
 import asyncio
 import json
 import logging
+import math
+import threading
 from collections import OrderedDict
 from pathlib import Path
 
@@ -192,6 +194,9 @@ CANVAS_H = 1208.0
 # calibration instead of dropping frames until extrinsicsCalibration reappears.
 _HUD_DATA_CACHE = OrderedDict()
 _HUD_CACHE_MAX_SEGMENTS = 32
+# Requests run _extract_hud_data on executor threads; held only around cache
+# access, never during extraction.
+_HUD_DATA_LOCK = threading.Lock()
 
 # Extraction costs seconds per segment and rlogs are immutable, so results
 # also persist to disk (same pattern as the frame_times cache) — the memory
@@ -454,15 +459,18 @@ def _extract_hud_data(store, fullname: str, start_seg: int, end_seg: int) -> lis
     # this route, so a cold seek into segment N doesn't drop frames until
     # extrinsicsCalibration/carParams reappear.
     best_seg = -1
-    for (lid, s), (_frames, c, h, b) in _HUD_DATA_CACHE.items():
-        if lid == local_id and s < start_seg and c is not None and s > best_seg:
-            best_seg, calib_rpy, height, brand = s, c, h, b
+    with _HUD_DATA_LOCK:
+        for (lid, s), (_frames, c, h, b) in _HUD_DATA_CACHE.items():
+            if lid == local_id and s < start_seg and c is not None and s > best_seg:
+                best_seg, calib_rpy, height, brand = s, c, h, b
 
     for seg in range(start_seg, end_seg + 1):
         key = (local_id, seg)
-        cached = _HUD_DATA_CACHE.get(key)
+        with _HUD_DATA_LOCK:
+            cached = _HUD_DATA_CACHE.get(key)
+            if cached is not None:
+                _HUD_DATA_CACHE.move_to_end(key)
         if cached is not None:
-            _HUD_DATA_CACHE.move_to_end(key)
             frames, seg_calib, seg_height, seg_brand = cached
             all_frames.extend(frames)
             if seg_calib is not None:
@@ -489,10 +497,11 @@ def _extract_hud_data(store, fullname: str, start_seg: int, end_seg: int) -> lis
             else:
                 frames = []
 
-        _HUD_DATA_CACHE[key] = (frames, calib_rpy, height, brand)
-        _HUD_DATA_CACHE.move_to_end(key)
-        while len(_HUD_DATA_CACHE) > _HUD_CACHE_MAX_SEGMENTS:
-            _HUD_DATA_CACHE.popitem(last=False)
+        with _HUD_DATA_LOCK:
+            _HUD_DATA_CACHE[key] = (frames, calib_rpy, height, brand)
+            _HUD_DATA_CACHE.move_to_end(key)
+            while len(_HUD_DATA_CACHE) > _HUD_CACHE_MAX_SEGMENTS:
+                _HUD_DATA_CACHE.popitem(last=False)
         all_frames.extend(frames)
 
     return all_frames
@@ -536,7 +545,8 @@ async def handle_hud_data(request):
     end = float(request.query.get("end", "60"))
 
     start_seg = int(start // 60)
-    end_seg = int(end // 60)
+    # A window ending exactly on a boundary needs nothing from the next segment.
+    end_seg = max(start_seg, math.ceil(end / 60) - 1)
     max_seg = route.get("maxqlog", 0)
     end_seg = min(end_seg, max_seg)
 

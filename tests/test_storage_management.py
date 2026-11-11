@@ -1,6 +1,5 @@
 """Tests for storage_management.py — get_storage_info, build_download_tar, run_cleanup."""
 
-import json
 import sys
 import tarfile
 import time
@@ -8,18 +7,32 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from storage_management import (
-    EMERGENCY_BYTES,
-    MIN_FREE_BYTES,
     RECYCLE_TTL,
-    build_download_tar,
+    download_file_list,
     get_storage_info,
     run_cleanup,
+    thresholds_for_total,
+    write_download_tar,
 )
+
+# The fake disk below is 128 GiB: its effective lines sit above the 20 GiB /
+# 10 GiB minimums (openpilot's deleter acts under 10 % = 12.8 GiB).
+DISK_TOTAL = 128 * 1024 ** 3
+PHASE1_LINE, EMERGENCY_LINE = thresholds_for_total(DISK_TOTAL)
+
+
+def build_download_tar(store, local_id, file_types, segments=None):
+    """The archive the download endpoint streams, collected for inspection."""
+    files = download_file_list(store, local_id, file_types, segments)
+    if not files:
+        return None
+    chunks = []
+    write_download_tar(files, chunks.append)
+    return BytesIO(b"".join(chunks))
 
 
 class TestGetStorageInfo:
@@ -99,8 +112,7 @@ class TestBuildDownloadTar:
 def _make_disk_usage(free):
     import collections
     DU = collections.namedtuple("DiskUsage", ["total", "used", "free"])
-    total = 128 * 1024 ** 3
-    return DU(total=total, used=total - free, free=free)
+    return DU(total=DISK_TOTAL, used=DISK_TOTAL - free, free=free)
 
 
 def _all_lids(store):
@@ -120,7 +132,7 @@ class TestCleanupPhase0:
         mock_store._hidden[lid] = old_time
         seg_paths = _seg_paths(mock_store, lid)
 
-        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(MIN_FREE_BYTES + 1)):
+        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(PHASE1_LINE + 1)):
             result = run_cleanup(mock_store)
 
         assert any(d["route"] == lid and d["reason"] == "recycled_expired" for d in result["deleted"])
@@ -132,7 +144,7 @@ class TestCleanupPhase0:
         lid = _all_lids(mock_store)[0]
         mock_store._hidden[lid] = time.time()
 
-        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(MIN_FREE_BYTES + 1)):
+        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(PHASE1_LINE + 1)):
             result = run_cleanup(mock_store)
 
         assert not any(d["route"] == lid for d in result["deleted"])
@@ -146,12 +158,11 @@ class TestCleanupPhase1:
         lid = _all_lids(mock_store)[0]
         seg_paths = _seg_paths(mock_store, lid)
 
-        call_count = {"n": 0}
+        # Low while the route is on disk, recovered once it is gone.
+        # (Robust to the number of disk_usage() calls per pass.)
         def fake_disk_usage(path):
-            call_count["n"] += 1
-            if call_count["n"] <= 2:
-                return _make_disk_usage(MIN_FREE_BYTES - 1)
-            return _make_disk_usage(MIN_FREE_BYTES + 1)
+            gone = not any(p.exists() for p in seg_paths)
+            return _make_disk_usage(PHASE1_LINE + 1 if gone else PHASE1_LINE - 1)
 
         with patch("storage_management.shutil.disk_usage", side_effect=fake_disk_usage):
             result = run_cleanup(mock_store)
@@ -166,7 +177,7 @@ class TestCleanupPhase1:
         for lid in lids:
             mock_store._preserved.add(lid)
 
-        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(MIN_FREE_BYTES - 1)):
+        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(PHASE1_LINE - 1)):
             result = run_cleanup(mock_store)
 
         assert not any(d["reason"] == "low_storage" for d in result["deleted"])
@@ -177,23 +188,26 @@ class TestCleanupPhase1:
         lid = _all_lids(mock_store)[0]
         mock_store._hidden[lid] = time.time()
 
-        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(MIN_FREE_BYTES - 1)):
+        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(PHASE1_LINE - 1)):
             result = run_cleanup(mock_store)
 
         assert not any(d["route"] == lid and d["reason"] == "low_storage" for d in result["deleted"])
 
-    def test_xattr_preserved_route_skipped(self, mock_store):
+    def test_protected_route_skipped(self, mock_store):
+        """A route holding one of the newest five user.preserve segments."""
         lid = _all_lids(mock_store)[0]
+        tapped = {str(p) for p in _seg_paths(mock_store, lid)}
 
-        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(MIN_FREE_BYTES - 1)), \
-             patch("storage_management.has_xattr_preserve", side_effect=lambda store, l: l == lid):
+        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(PHASE1_LINE - 1)), \
+             patch("storage_management._read_preserve_xattr",
+                   side_effect=lambda p: b"1" if str(p) in tapped else None):
             result = run_cleanup(mock_store)
 
         assert not any(d["route"] == lid for d in result["deleted"])
         assert lid in mock_store._raw
 
     def test_no_deletion_when_storage_ok(self, mock_store):
-        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(MIN_FREE_BYTES + 1)):
+        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(PHASE1_LINE + 1)):
             result = run_cleanup(mock_store)
 
         assert not any(d["reason"] == "low_storage" for d in result["deleted"])
@@ -211,7 +225,7 @@ class TestCleanupPhase2:
         # (Robust to the exact number of _free_bytes() calls per cleanup pass.)
         def fake_disk_usage(path):
             saved_gone = not any(p.exists() for p in seg_paths)
-            return _make_disk_usage(EMERGENCY_BYTES + 1 if saved_gone else EMERGENCY_BYTES - 1)
+            return _make_disk_usage(EMERGENCY_LINE + 1 if saved_gone else EMERGENCY_LINE - 1)
 
         with patch("storage_management.shutil.disk_usage", side_effect=fake_disk_usage):
             result = run_cleanup(mock_store)
@@ -221,12 +235,12 @@ class TestCleanupPhase2:
         for p in seg_paths:
             assert not p.exists()
 
-    def test_xattr_preserved_saved_route_never_deleted(self, mock_store):
+    def test_protected_saved_route_not_deleted_in_emergency(self, mock_store):
         lid = _all_lids(mock_store)[0]
         mock_store._preserved.add(lid)
 
-        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(EMERGENCY_BYTES - 1)), \
-             patch("storage_management.has_xattr_preserve", return_value=True):
+        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(EMERGENCY_LINE - 1)), \
+             patch("storage_management._read_preserve_xattr", return_value=b"1"):
             result = run_cleanup(mock_store)
 
         assert not any(d["route"] == lid and d["reason"] == "emergency" for d in result["deleted"])
@@ -236,7 +250,7 @@ class TestCleanupPhase2:
         lid = _all_lids(mock_store)[0]
         mock_store._preserved.add(lid)
 
-        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(EMERGENCY_BYTES + 1)):
+        with patch("storage_management.shutil.disk_usage", return_value=_make_disk_usage(EMERGENCY_LINE + 1)):
             result = run_cleanup(mock_store)
 
         assert not any(d["reason"] == "emergency" for d in result["deleted"])
@@ -315,7 +329,7 @@ class TestActiveRecordingGuard:
             assert is_being_written(mock_store, lid) is False
 
     def test_recycled_reclaim_spares_active_recording(self, mock_store):
-        """Phase 1a: free < 20GB empties the recycle bin — but not a route
+        """Phase 1a: free under the phase 1 line empties the recycle bin — but not a route
         still being written."""
         lid = _all_lids(mock_store)[0]
         seg_paths = _seg_paths(mock_store, lid)
@@ -324,7 +338,7 @@ class TestActiveRecordingGuard:
         mock_store._hidden[lid] = time.time()  # in the bin, inside its grace
 
         with patch("storage_management.shutil.disk_usage",
-                   return_value=_make_disk_usage(MIN_FREE_BYTES - 1)), \
+                   return_value=_make_disk_usage(PHASE1_LINE - 1)), \
              patch.object(type(mock_store), "_is_onroad", staticmethod(lambda: True)):
             result = run_cleanup(mock_store)
 
@@ -342,7 +356,7 @@ class TestActiveRecordingGuard:
         mock_store._hidden[lid] = time.time() - RECYCLE_TTL - 1
 
         with patch("storage_management.shutil.disk_usage",
-                   return_value=_make_disk_usage(MIN_FREE_BYTES + 1)), \
+                   return_value=_make_disk_usage(PHASE1_LINE + 1)), \
              patch.object(type(mock_store), "_is_onroad", staticmethod(lambda: True)):
             result = run_cleanup(mock_store)
 
@@ -361,7 +375,7 @@ class TestActiveRecordingGuard:
         mock_store._hidden[lid] = old
 
         with patch("storage_management.shutil.disk_usage",
-                   return_value=_make_disk_usage(MIN_FREE_BYTES + 1)):
+                   return_value=_make_disk_usage(PHASE1_LINE + 1)):
             result = run_cleanup(mock_store)
 
         assert any(d["route"] == lid for d in result["deleted"])

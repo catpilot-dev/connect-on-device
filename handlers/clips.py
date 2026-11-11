@@ -97,9 +97,12 @@ async def handle_clips_for_route(request: web.Request) -> web.Response:
     route_name, route, store = get_route_or_404(request)
     mine = [_public(c) for c in request.app["clip_store"].list()
             if c.get("local_id") == route["_local_id"]]
+    # Off the loop: the last segment's first measurement runs ffprobe.
+    cameras = await asyncio.get_running_loop().run_in_executor(
+        store._executor, clips.available_ranges, route)
     return web.json_response({
         "clips": mine,
-        "cameras": clips.available_ranges(route),
+        "cameras": cameras,
         "supported": _supported(request),
         "free_bytes": clips._free_bytes(store),
     })

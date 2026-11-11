@@ -6,6 +6,7 @@ from aiohttp import web
 
 from config import OPENPILOT_DIR as _OPENPILOT_DIR, PARAMS_DIR
 from handler_helpers import error_response, parse_json, read_param, write_param, read_plugin_param, write_plugin_param
+from handlers.middleware import is_onroad
 
 logger = logging.getLogger("connect")
 
@@ -56,6 +57,26 @@ _PLUGIN_TOGGLE_PARAMS = {
     "CatEyePhoneRequired": ("phone_display", "CatEyePhoneRequired"),
 }
 
+# Toggles the stock settings UI greys out while driving: offroad-only
+# (AdbEnabled, JoystickDebugMode, LongitudinalManeuverMode; the manager reads
+# the last two live and swaps controlsd out) or locked while engaged
+# (AlphaLongitudinalEnabled, OpenpilotEnabledToggle, RecordFront, RecordAudio:
+# the recorders only pick the change up on restart). COD only knows onroad, so
+# it locks them for the whole drive.
+# COD's own settings served via the toggles panel: key → RouteStore setting.
+# Stored in COD's state file (.route_metadata.json), never in the params dir,
+# where openpilot's Params::clearAll unlinks every unregistered key. The Cod
+# prefix keeps them from being mistaken for openpilot params.
+COD_SETTING_TOGGLES = {
+    "CodReverseGeocode": "reverse_geocode",
+}
+
+ONROAD_LOCKED_TOGGLES = frozenset({
+    "AdbEnabled", "JoystickDebugMode", "LongitudinalManeuverMode",
+    "AlphaLongitudinalEnabled", "OpenpilotEnabledToggle",
+    "RecordFront", "RecordAudio",
+})
+
 # Mutual exclusion pairs — toggling one ON turns the other OFF
 _TOGGLE_MUTEX = {
     "JoystickDebugMode": "LongitudinalManeuverMode",
@@ -74,16 +95,30 @@ async def handle_toggles_get(request: web.Request) -> web.Response:
             result[key] = int(raw) if raw else 2  # default: Relaxed
         else:
             result[key] = read_param(key) == "1"
+    store = request.app["store"]
+    for key, setting in COD_SETTING_TOGGLES.items():
+        result[key] = store.get_setting(setting)
     return web.json_response(result)
 
 
 async def handle_toggles_set(request: web.Request) -> web.Response:
-    """POST /v1/toggles — set a toggle param."""
+    """POST /v1/toggles — set a toggle param or a COD setting."""
     body = await parse_json(request)
     key = body.get("key", "")
     value = body.get("value")
+    if key in COD_SETTING_TOGGLES:
+        if not request.app["store"].set_setting(COD_SETTING_TOGGLES[key], bool(value)):
+            return error_response("Could not save the setting", 500)
+        return web.json_response({"status": "ok", "key": key, "value": bool(value)})
     if key not in TOGGLE_PARAMS:
         raise web.HTTPBadRequest(text=json.dumps({"error": f"Unknown toggle: {key}"}))
+    touched = {key, _TOGGLE_MUTEX[key]} if value and key in _TOGGLE_MUTEX else {key}
+    if touched & ONROAD_LOCKED_TOGGLES and is_onroad():
+        return web.json_response(
+            {"error": "Vehicle is driving — this toggle can only be changed offroad",
+             "isOnroad": True},
+            status=409,
+        )
     try:
         if key in _PLUGIN_TOGGLE_PARAMS:
             plugin_id, param_name = _PLUGIN_TOGGLE_PARAMS[key]
@@ -104,43 +139,6 @@ PARAMS = {
     "LongitudinalPersonality": {"type": "int", "label": "Driving Personality", "default": 2},
 }
 
-MAPD_PARAM_KEYS = {"MapdSpeedLimitControlEnabled", "MapdSpeedLimitOffsetPercent", "MapdCurveTargetLatAccel"}
-
-OFFSET_VALUES = [0, 5, 10, 15]            # indexed by pill selection
-LAT_ACCEL_VALUES = [1.5, 2.0, 2.5, 3.0]   # indexed by pill selection
-
-
-def update_mapd_settings():
-    """Regenerate MapdSettings JSON from plugin params (snake_case keys for mapd Go daemon).
-
-    Reads from /data/plugins-runtime/speedlimitd/data/, writes to /data/params/d/MapdSettings.
-    """
-    enabled = read_plugin_param("speedlimitd", "MapdSpeedLimitControlEnabled") == "1"
-
-    try:
-        offset_idx = int(read_plugin_param("speedlimitd", "MapdSpeedLimitOffsetPercent", "2"))
-    except ValueError:
-        offset_idx = 2
-    offset_pct = OFFSET_VALUES[offset_idx] if 0 <= offset_idx < len(OFFSET_VALUES) else 10
-
-    try:
-        lat_idx = int(read_plugin_param("speedlimitd", "MapdCurveTargetLatAccel", "0"))
-    except ValueError:
-        lat_idx = 0
-    lat_accel = LAT_ACCEL_VALUES[lat_idx] if 0 <= lat_idx < len(LAT_ACCEL_VALUES) else 1.5
-
-    settings = {
-        "speed_limit_control_enabled": enabled,
-        "map_curve_speed_control_enabled": enabled,
-        "vision_curve_speed_control_enabled": enabled,
-        "speed_limit_offset": offset_pct / 100.0,
-        "map_curve_target_lat_a": lat_accel,
-        "vision_curve_target_lat_a": lat_accel,
-    }
-
-    write_param("MapdSettings", json.dumps(settings))
-
-
 async def handle_params_get(request: web.Request) -> web.Response:
     """GET /v1/params — read openpilot params from /data/params/d/."""
     result = {}
@@ -157,7 +155,7 @@ async def handle_params_get(request: web.Request) -> web.Response:
 
 async def handle_params_set(request: web.Request) -> web.Response:
     """POST /v1/params — set a single param {key, value}"""
-    body = await request.json()
+    body = await parse_json(request)
     key = body.get("key")
     value = body.get("value")
     if key not in PARAMS:
@@ -166,8 +164,9 @@ async def handle_params_set(request: web.Request) -> web.Response:
     if meta["type"] == "bool":
         raw = "1" if value else "0"
     else:
-        raw = str(int(value))
+        try:
+            raw = str(int(value))
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text=json.dumps({"error": f"{key} must be an integer"}))
     write_param(key, raw)
-    if key in MAPD_PARAM_KEYS:
-        update_mapd_settings()
     return web.json_response({"status": "ok", "key": key, "value": value})

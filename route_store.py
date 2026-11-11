@@ -7,8 +7,11 @@ only parsed when the list page is visited, not during background scans.
 
 import json
 import logging
+import os
 import re
 import sys
+import tempfile
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -17,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from log_parser import _find_first_gps, _find_first_gps_time, _find_last_gps, _parse_log_metadata
+from log_parser import _find_first_gps, _find_first_gps_time, _parse_log_metadata
 
 logger = logging.getLogger("connect")
 
@@ -35,6 +38,18 @@ METADATA_FILE = ".route_metadata.json"
 _NOMINATIM_URL = "https://nominatim.openstreetmap.org/reverse"
 _NOMINATIM_HEADERS = {"User-Agent": "connect-on-device/1.0"}
 _last_geocode_time = 0.0
+# A route whose lookup found no road-level name (or failed, e.g. offline) is
+# retried at most this often instead of on every view.
+GEOCODE_RETRY_SEC = 24 * 3600
+
+# COD-owned settings, kept in the top-level "settings" object of
+# METADATA_FILE. Not openpilot params: Params::clearAll unlinks every file in
+# the params dir that is not a registered key. A missing or non-bool value
+# means the default here.
+SETTING_DEFAULTS = {
+    # Send each drive's start/end position to Nominatim for a street name.
+    "reverse_geocode": True,
+}
 
 
 def _reverse_geocode(lat: float, lng: float) -> tuple[str | None, bool]:
@@ -88,7 +103,7 @@ def _route_counter(local_id: str) -> int:
     except (ValueError, IndexError):
         return 0
 
-# Add openpilot to path for LogReader
+# Add openpilot to path so log_parser can import openpilot.cereal
 if OPENPILOT_DIR not in sys.path:
     sys.path.insert(0, OPENPILOT_DIR)
 
@@ -131,12 +146,18 @@ class RouteStore:
         self._metadata: dict = {}         # route_id -> route_metadata.py format
         self._hidden: dict = {}            # local_id -> hide_time (Unix epoch)
         self._preserved: set = set()      # local_ids protected from cleanup
+        self._settings: dict = {}         # COD settings (see SETTING_DEFAULTS)
         self._stats: dict = {"all": {}, "week": {}, "reference_time": 0}
+        self._unlisted_stats_routes: list = []  # pending routes with device-posted stats
         # Dot-prefixed filename so uploader.py clear_locks() skips it
         self._metadata_path = Path(data_dir) / METADATA_FILE
         self._agnos_version: str | None = None
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._bg_scanning = False
+        self._save_lock = threading.Lock()
+        self._geocode_lock = threading.Lock()
+        self._geocoding: set = set()      # local_ids with a geocode running
+        self._save_disabled = False
 
         self._load_metadata()
         self._detect_dongle_id()
@@ -180,27 +201,114 @@ class RouteStore:
                 else:
                     self._hidden = {}
                 self._preserved = set(data.get("preserved_routes", []))
+                raw_settings = data.get("settings")
+                self._settings = {
+                    k: v for k, v in raw_settings.items()
+                    if k in SETTING_DEFAULTS and isinstance(v, bool)
+                } if isinstance(raw_settings, dict) else {}
                 logger.info("Loaded metadata.json: %d routes, %d hidden, %d preserved",
                             len(self._metadata), len(self._hidden), len(self._preserved))
             except Exception as e:
-                logger.warning("Failed to load metadata.json: %s", e)
                 self._metadata = {}
+                self._hidden = {}
+                self._preserved = set()
+                self._settings = {}
+                # The next save would overwrite the only copy of notes,
+                # bookmarks and saved/hidden state: keep the unreadable file.
+                stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                aside = self._metadata_path.with_name(f"{METADATA_FILE}.unreadable-{stamp}")
+                try:
+                    os.replace(self._metadata_path, aside)
+                    logger.error("Unreadable %s (%s); moved aside to %s, starting empty",
+                                 self._metadata_path, e, aside.name)
+                except OSError as mv_err:
+                    self._save_disabled = True
+                    logger.error("Unreadable %s (%s) and could not move it aside (%s); "
+                                 "metadata saves disabled", self._metadata_path, e, mv_err)
 
     def _save_metadata(self):
-        """Save metadata.json in route_metadata.py-compatible format."""
-        data = {
-            "version": "1.0",
-            "last_updated": datetime.now(tz=timezone.utc).isoformat(),
-            "hidden_routes": dict(sorted(self._hidden.items())),
-            "preserved_routes": sorted(self._preserved),
-            "routes": self._metadata,
-        }
-        try:
-            tmp = self._metadata_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2))
-            tmp.rename(self._metadata_path)
-        except Exception as e:
-            logger.debug("Failed to save metadata.json: %s", e)
+        """Save metadata.json in route_metadata.py-compatible format.
+
+        Called from the event loop and from executor threads: the lock keeps
+        writers from interleaving, and other threads may still mutate the
+        dicts while they are serialised (hence the retry). Returns True once
+        the file is on disk.
+        """
+        if self._save_disabled:
+            return False
+        with self._save_lock:
+            text = None
+            for _ in range(5):
+                try:
+                    text = json.dumps({
+                        "version": "1.0",
+                        "last_updated": datetime.now(tz=timezone.utc).isoformat(),
+                        "hidden_routes": dict(sorted(self._hidden.items())),
+                        "preserved_routes": sorted(self._preserved),
+                        "settings": dict(sorted(self._settings.items())),
+                        "routes": self._metadata,
+                    }, indent=2)
+                    break
+                except RuntimeError as e:  # dict changed size during iteration
+                    err = e
+            if text is None:
+                logger.warning("Failed to save metadata.json: %s", err)
+                return False
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(dir=self._metadata_path.parent,
+                                           prefix=f"{METADATA_FILE}.", suffix=".tmp")
+                os.fchmod(fd, 0o644)  # mkstemp creates 0600
+                with os.fdopen(fd, "w") as f:
+                    f.write(text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self._metadata_path)
+                return True
+            except Exception as e:
+                logger.warning("Failed to save metadata.json: %s", e)
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                return False
+
+    # ── COD settings ──────────────────────────────────────────────
+
+    def get_setting(self, name: str) -> bool:
+        return self._settings.get(name, SETTING_DEFAULTS[name])
+
+    def set_setting(self, name: str, value: bool) -> bool:
+        """Set and persist a COD setting. Returns False, with the old value
+        kept, if the metadata file could not be written."""
+        if name not in SETTING_DEFAULTS:
+            raise KeyError(name)
+        missing = object()
+        old = self._settings.get(name, missing)
+        self._settings[name] = bool(value)
+        if self._save_metadata():
+            return True
+        if old is missing:
+            self._settings.pop(name, None)
+        else:
+            self._settings[name] = old
+        return False
+
+    @property
+    def reverse_geocode_enabled(self) -> bool:
+        return self.get_setting("reverse_geocode")
+
+    def set_reverse_geocode_enabled(self, enabled: bool) -> bool:
+        return self.set_setting("reverse_geocode", enabled)
+
+    def _lookup_address(self, lat: float, lng: float) -> tuple[str | None, bool]:
+        """The only way to reach Nominatim: (None, False) without a request
+        while the reverse-geocode setting is off. tests/test_fix_geocode_switch.py
+        fails if any other code calls _reverse_geocode."""
+        if not self.reverse_geocode_enabled:
+            return None, False
+        return _reverse_geocode(lat, lng)
 
     def _wall_time_to_route_date(self, wall_time_nanos: int, lng: float | None = None) -> str:
         """Convert wallTimeNanos to comma route date format: YYYY-MM-DD--HH-MM-SS in local time."""
@@ -222,7 +330,8 @@ class RouteStore:
 
         # GPS time → wall_time_nanos (used for route_date in fullname)
         # Prefer GPS time (accurate), fall back to initData wallTimeNanos
-        # (may be AGNOS build date on old firmware, but corrected by background enrichment)
+        # (may be the AGNOS build date on old firmware; replaced once an
+        # enrichment pass finds a GPS time)
         gps_t = meta.get("gps_time")
         if gps_t:
             result["wall_time_nanos"] = int(gps_t * 1e9)
@@ -304,12 +413,13 @@ class RouteStore:
         return result
 
     def _needs_enrich(self, lid: str) -> bool:
-        """Check if a route needs background enrichment."""
+        """Check if a route needs the full enrichment run on open (ensure_enriched)."""
         meta = self._metadata.get(lid)
         if not meta:
             return True
         # Re-enrich routes missing gps_time (enriched before GPS time extraction)
-        if meta.get("enriched") and meta.get("gps_time") is None:
+        if (meta.get("enriched") and meta.get("gps_time") is None
+                and not meta.get("gps_enrich_attempted")):
             meta.pop("enriched", None)
             return True
         # Fully enriched — done (multi-segment GPS fallback + geocoding complete)
@@ -461,7 +571,7 @@ class RouteStore:
         system wall clock (AGNOS seeds it from build time). Result cached on
         self._stats and returned.
         """
-        routes = list(self._routes.values())
+        routes = list(self._routes.values()) + self._unlisted_stats_routes
         reference_now = max((r.get("create_time") or 0 for r in routes), default=0)
         week_ago = reference_now - self.WEEK_SECONDS
 
@@ -505,6 +615,7 @@ class RouteStore:
         routes = {}
         fullname_map = {}
         local_id_map = {}
+        stats_only = []
 
         for local_id, info in self._raw.items():
             if local_id in self._hidden:
@@ -524,6 +635,14 @@ class RouteStore:
             if not internal.get("wall_time_nanos"):
                 continue
 
+            # Not yet parsed from its log (entry made by a drive-stats POST):
+            # it stays pending, since listing it now would give it a UTC-dated
+            # fullname that changes once enrichment supplies the timezone.
+            # The device-posted stats still count in the aggregate.
+            if not self._is_log_parsed(local_id):
+                stats_only.append(route)
+                continue
+
             fullname = route["fullname"]
             routes[fullname] = route
             fullname_map[fullname] = local_id
@@ -532,6 +651,7 @@ class RouteStore:
         self._routes = routes
         self._fullname_map = fullname_map
         self._local_id_map = local_id_map
+        self._unlisted_stats_routes = stats_only
 
         self._compute_stats()
 
@@ -542,9 +662,10 @@ class RouteStore:
     def _enrich_one(self, local_id: str, segments: list) -> dict | None:
         """Parse log metadata for a single route. Runs in thread pool.
 
-        Prefers qlog (~400KB) over rlog (~8MB). Tries segment 0 first for
-        initData + GPS + partial distance, then checks later segments for
-        GPS only (cold starts can delay GPS lock).
+        Shared by every enrichment path (list, /scan, route open). Prefers
+        qlog (~400KB) over rlog (~8MB). Tries segment 0 first for initData +
+        GPS + partial distance, then checks later segments for GPS only (cold
+        starts can delay GPS lock).
 
         Per-segment distance accumulation is intentionally omitted — the UI
         computes accurate distance from coords.json on first route view.
@@ -558,8 +679,7 @@ class RouteStore:
         if seg0_log:
             result = _parse_log_metadata(seg0_log)
 
-        if not result:
-            result = {}
+        result = dict(result) if result else {}
 
         # If no GPS coords or time, try later segments (GPS lock can take 5+ min)
         need_coords = not result.get("start_lat")
@@ -589,7 +709,15 @@ class RouteStore:
         if seg_dist > 0:
             result["total_distance_m"] = seg_dist
 
-        return result if result else None
+        if not result:
+            return None
+        # The device posts the drive's GPS start time with its drive stats;
+        # keep it when the logs never got a fix.
+        if not result.get("gps_time"):
+            known = (self._metadata.get(local_id) or {}).get("gps_time")
+            if known:
+                result["gps_time"] = known
+        return result
 
     # Fields owned by the user or background workers — never derivable from
     # logs, so every enrichment path must carry them over when it rebuilds a
@@ -597,9 +725,24 @@ class RouteStore:
     # worker re-scan and re-extract; losing notes/bookmarks loses user data.
     _PRESERVED_META_FIELDS = ("drive_stats", "notes", "bookmarks",
                               "drive_bookmarks_imported", "hud_capture_state")
+    # Fields COD derives itself after the log parse (geocoding, engagement,
+    # attempt stamps). Dropping them re-triggers the expensive work, and a
+    # lost gps_enrich_attempted makes a no-fix route re-enrich forever.
+    _PRESERVED_DERIVED_FIELDS = ("start_address", "end_address", "engagement_pct",
+                                 "engagement_metric_version", "gps_enrich_attempted",
+                                 "geocode_attempted_at")
+
+    # Any of these means the entry was built from a log parse. Entries created
+    # by a drive-stats POST, a note or a bookmark carry none of them; such a
+    # route is still pending enrichment.
+    _LOG_PARSED_MARKERS = ("creation_time", "dongle_id", "enriched", "source")
+
+    def _is_log_parsed(self, local_id: str) -> bool:
+        meta = self._metadata.get(local_id)
+        return bool(meta) and any(k in meta for k in self._LOG_PARSED_MARKERS)
 
     def _preserve_user_fields(self, existing: dict, entry: dict) -> dict:
-        for key in self._PRESERVED_META_FIELDS:
+        for key in self._PRESERVED_META_FIELDS + self._PRESERVED_DERIVED_FIELDS:
             if existing.get(key) is not None and key not in entry:
                 entry[key] = existing[key]
         return entry
@@ -663,7 +806,7 @@ class RouteStore:
             if len(coords) > 100:
                 candidates.append(coords[100])  # ~10s at 10Hz
             for c in candidates:
-                name, is_road = _reverse_geocode(c["lat"], c["lng"])
+                name, is_road = self._lookup_address(c["lat"], c["lng"])
                 if name and is_road:
                     return name
             # First segment with coords but no road — keep trying next segment
@@ -685,7 +828,7 @@ class RouteStore:
             if len(coords) > 100:
                 candidates.append(coords[-100])  # ~10s before end
             for c in candidates:
-                name, is_road = _reverse_geocode(c["lat"], c["lng"])
+                name, is_road = self._lookup_address(c["lat"], c["lng"])
                 if name and is_road:
                     return name
             # This segment's GPS doesn't resolve to a road — try earlier segment
@@ -696,8 +839,24 @@ class RouteStore:
 
         Scans coords.json for GPS positions that resolve to actual road names,
         skipping vague city-level results from parking lots or unmapped areas.
-        Returns True if metadata was updated.
+        Returns True if metadata was updated. Returns at once if a geocode of
+        this route is already running or was attempted within
+        GEOCODE_RETRY_SEC, or at once without a request or a retry stamp while
+        the reverse-geocode setting is off.
         """
+        if not self.reverse_geocode_enabled:
+            return False
+        with self._geocode_lock:
+            if local_id in self._geocoding:
+                return False
+            self._geocoding.add(local_id)
+        try:
+            return self._geocode_route(local_id)
+        finally:
+            with self._geocode_lock:
+                self._geocoding.discard(local_id)
+
+    def _geocode_route(self, local_id: str) -> bool:
         meta = self._metadata.get(local_id)
         if not meta:
             return False
@@ -709,6 +868,11 @@ class RouteStore:
         updated = False
         info = self._raw.get(local_id)
         if not info:
+            return False
+
+        # abs(): the AGNOS clock can step backwards to its build date after a reboot
+        last = meta.get("geocode_attempted_at")
+        if last is not None and abs(time.time() - last) < GEOCODE_RETRY_SEC:
             return False
 
         if meta.get("start_address") is None:
@@ -723,31 +887,48 @@ class RouteStore:
                 meta["end_address"] = addr
                 updated = True
 
+        # Switched off mid-run: keep what was found but leave no stamp, so
+        # turning it back on finishes the route straight away.
+        if self.reverse_geocode_enabled:
+            meta["geocode_attempted_at"] = time.time()
+        elif not updated:
+            return False
         if updated:
             self._rebuild_routes()
-            self._save_metadata()
             logger.info("Geocoded route %s: %s → %s",
                         local_id, meta.get("start_address"), meta.get("end_address"))
+        self._save_metadata()
         return updated
 
     @staticmethod
     def _is_onroad() -> bool:
-        """Check if openpilot is currently driving. Yields CPU to controls when True."""
+        """Check if openpilot is currently driving. Yields CPU to controls when True.
+
+        manager writes IsOffroad (v0.11.2+); IsOnroad is only read when
+        IsOffroad is missing or empty, for older bases.
+        """
+        try:
+            offroad = Path(f"{PARAMS_DIR}/IsOffroad").read_bytes().strip()
+        except Exception:
+            offroad = b""
+        if offroad:
+            return offroad != b"1"
         try:
             return Path(f"{PARAMS_DIR}/IsOnroad").read_bytes().strip() == b"1"
         except Exception:
             return False
 
     def get_pending_route_ids(self) -> list[dict]:
-        """Return minimal info for routes in _raw not yet in _metadata.
+        """Return minimal info for routes in _raw not yet parsed from their logs.
 
-        These are routes on disk that haven't been scanned yet. The list
-        endpoint includes them as placeholder cards with spinners.
+        These are routes on disk that haven't been scanned yet (no metadata
+        entry, or only one made by a drive-stats POST, note or bookmark). The
+        list endpoint includes them as placeholder cards with spinners.
         Skips hidden routes and single-segment stubs.
         """
         pending = []
         for lid, info in self._raw.items():
-            if lid in self._metadata or lid in self._hidden:
+            if lid in self._hidden or self._is_log_parsed(lid):
                 continue
             seg_count = len(info["segments"])
             if seg_count < 2:
@@ -766,62 +947,33 @@ class RouteStore:
         Called by the /scan endpoint when the frontend requests enrichment
         for one pending route at a time (progressive loading).
         """
-        if local_id in self._metadata or local_id in self._hidden:
+        if local_id in self._hidden or self._is_log_parsed(local_id):
             return None
         info = self._raw.get(local_id)
         if not info:
             return None
 
-        sorted_segs = sorted(info["segments"], key=lambda s: s["number"])
-
-        # Parse seg 0: prefer qlog (tiny) over rlog (huge)
-        log_file = None
-        for seg in sorted_segs[:1]:
-            log_file = self._find_qlog(seg["path"]) or self._find_rlog(seg["path"])
-        if not log_file:
-            return None
-
-        result = _parse_log_metadata(log_file)
+        result = self._enrich_one(local_id, info["segments"])
         if not result:
             return None
 
-        # GPS fallback for cold start
-        need_coords = not result.get("start_lat")
-        need_time = not result.get("gps_time")
-        if need_coords or need_time:
-            for seg in sorted_segs[1:]:
-                log = self._find_qlog(seg["path"]) or self._find_rlog(seg["path"])
-                if not log:
-                    continue
-                if need_coords:
-                    gps = _find_first_gps(log)
-                    if gps:
-                        result["start_lat"] = gps[0]
-                        result["start_lng"] = gps[1]
-                        need_coords = False
-                if need_time:
-                    gps_t = _find_first_gps_time(log)
-                    if gps_t:
-                        result["gps_time"] = gps_t - seg["number"] * 60
-                        need_time = False
-                if not need_coords and not need_time:
-                    break
-
         # Skip stubs: < 2 segments AND no GPS
         has_gps = result.get("start_lat") is not None
-        if len(sorted_segs) < 2 and not has_gps:
+        if len(info["segments"]) < 2 and not has_gps:
             return None
 
         entry = self._log_to_metadata_entry(local_id, result)
         entry["enriched"] = False
         self._preserve_user_fields(self._metadata.get(local_id, {}), entry)
+        if not result.get("gps_time"):
+            entry["gps_enrich_attempted"] = True
         self._metadata[local_id] = entry
 
         # Reverse-geocode start address
         lat = result.get("start_lat")
         lng = result.get("start_lng")
         if lat and lng:
-            addr, is_road = _reverse_geocode(lat, lng)
+            addr, is_road = self._lookup_address(lat, lng)
             if addr:
                 entry["start_address"] = addr
 
@@ -834,12 +986,15 @@ class RouteStore:
         return self._routes.get(fullname) if fullname else None
 
     def enrich_new_routes(self) -> int:
-        """Enrich routes not yet in metadata — called by list endpoint, not during scan.
+        """Quick-enrich routes not yet parsed from their logs — called by the
+        device-stats endpoint, not during scan.
 
-        Finds routes in _raw that are NOT in _metadata and NOT in _hidden.
-        Parses seg 0 qlog.zst for initData + GPS, tries later segments for GPS
-        on cold start. Reverse-geocodes start address. Stores in metadata with
-        enriched=False (full enrichment deferred to explicit Enrich button).
+        Finds routes in _raw that are not hidden and either not yet parsed
+        (see _is_log_parsed) or still missing a GPS time that has not been
+        looked for. Parses seg 0 qlog.zst for initData + GPS, tries later
+        segments for GPS on cold start. Reverse-geocodes start address. Stores
+        in metadata with enriched=False (ensure_enriched runs the full
+        enrichment when the route is opened).
 
         Skips stub routes (< 2 segments AND no GPS) — these won't appear in list.
 
@@ -848,7 +1003,7 @@ class RouteStore:
         new_routes = [
             (lid, info) for lid, info in self._raw.items()
             if lid not in self._hidden
-            and (lid not in self._metadata
+            and (not self._is_log_parsed(lid)
                  or (self._metadata[lid].get("gps_time") is None
                      and not self._metadata[lid].get("gps_enrich_attempted")))
         ]
@@ -863,52 +1018,18 @@ class RouteStore:
 
         for local_id, info in new_routes:
             try:
-                sorted_segs = sorted(info["segments"], key=lambda s: s["number"])
-
-                # Skip stubs: < 2 segments with no qlog/rlog
-                seg_count = len(sorted_segs)
-
-                # Parse seg 0: prefer qlog (tiny) over rlog (huge)
-                log_file = None
-                for seg in sorted_segs[:1]:
-                    log_file = self._find_qlog(seg["path"]) or self._find_rlog(seg["path"])
-                if not log_file:
-                    continue
-
-                result = _parse_log_metadata(log_file)
+                result = self._enrich_one(local_id, info["segments"])
                 if not result:
                     continue
 
-                # If no GPS in seg 0, try later segments (cold start)
-                need_coords = not result.get("start_lat")
-                need_time = not result.get("gps_time")
-                if need_coords or need_time:
-                    for seg in sorted_segs[1:]:
-                        log = self._find_qlog(seg["path"]) or self._find_rlog(seg["path"])
-                        if not log:
-                            continue
-                        if need_coords:
-                            gps = _find_first_gps(log)
-                            if gps:
-                                result["start_lat"] = gps[0]
-                                result["start_lng"] = gps[1]
-                                need_coords = False
-                        if need_time:
-                            gps_t = _find_first_gps_time(log)
-                            if gps_t:
-                                result["gps_time"] = gps_t - seg["number"] * 60
-                                need_time = False
-                        if not need_coords and not need_time:
-                            break
-
                 # Skip stubs: < 2 segments AND no GPS (too short to be useful)
                 has_gps = result.get("start_lat") is not None
-                if seg_count < 2 and not has_gps:
+                if len(info["segments"]) < 2 and not has_gps:
                     continue
 
                 existing = self._metadata.get(local_id, {})
                 entry = self._log_to_metadata_entry(local_id, result)
-                entry["enriched"] = False  # Full enrichment deferred to Enrich button
+                entry["enriched"] = False  # full enrichment runs on open (ensure_enriched)
                 self._preserve_user_fields(existing, entry)
                 if not result.get("gps_time"):
                     entry["gps_enrich_attempted"] = True
@@ -918,7 +1039,7 @@ class RouteStore:
                 lat = result.get("start_lat")
                 lng = result.get("start_lng")
                 if lat and lng:
-                    addr, is_road = _reverse_geocode(lat, lng)
+                    addr, is_road = self._lookup_address(lat, lng)
                     if addr:
                         entry["start_address"] = addr
 
@@ -1022,8 +1143,10 @@ class RouteStore:
     def dongle_id(self):
         return self._dongle_id
 
-    def get_route(self, fullname: str) -> dict | None:
-        self.scan()
+    # Lookups are called synchronously from async handlers: a hit answers from
+    # the index, and only a miss (e.g. a brand-new route) may run scan(), which
+    # still honours CACHE_TTL. async_scan keeps the index fresh off the loop.
+    def _lookup_route(self, fullname: str) -> dict | None:
         route = self._routes.get(fullname)
         if not route:
             # Fallback: try lookup by local_id (e.g. 0000011d--258ef95d84)
@@ -1032,17 +1155,38 @@ class RouteStore:
                 route = self._routes.get(fn)
         return route
 
-    def get_local_id(self, fullname: str) -> str | None:
-        self.scan()
+    def _lookup_local_id(self, fullname: str) -> str | None:
         lid = self._fullname_map.get(fullname)
         if not lid and fullname in self._local_id_map:
             lid = fullname  # Already a local_id
         return lid
 
-    def get_route_by_local_id(self, local_id: str) -> dict | None:
-        self.scan()
-        fullname = self._local_id_map.get(local_id)
-        return self._routes.get(fullname) if fullname else None
+    def _refresh_if_stale(self):
+        """Like async_scan for a stale index: refresh off the caller's thread."""
+        if (time.time() - self._last_scan) < CACHE_TTL or self._bg_scanning:
+            return
+        if self._is_onroad():
+            return
+        self._bg_scanning = True
+        threading.Thread(target=self._bg_scan, daemon=True).start()
+
+    def get_route(self, fullname: str) -> dict | None:
+        route = self._lookup_route(fullname)
+        if route is None:
+            self.scan()
+            route = self._lookup_route(fullname)
+        else:
+            self._refresh_if_stale()
+        return route
+
+    def get_local_id(self, fullname: str) -> str | None:
+        lid = self._lookup_local_id(fullname)
+        if lid is None:
+            self.scan()
+            lid = self._lookup_local_id(fullname)
+        else:
+            self._refresh_if_stale()
+        return lid
 
     def hide_route(self, local_id: str):
         """Mark a route as hidden (soft-delete). Hidden from listings, auto-purged after 7 days."""
@@ -1106,7 +1250,7 @@ class RouteStore:
         bookmarks.append({"time_sec": round(time_sec, 1), "label": label})
         bookmarks.sort(key=lambda b: b["time_sec"])
         meta["bookmarks"] = bookmarks
-        self._executor.submit(self._save_metadata)
+        self._bookmarks_changed(local_id)
         return bookmarks
 
     def update_bookmark(self, local_id: str, index: int, label: str) -> list:
@@ -1117,7 +1261,7 @@ class RouteStore:
         bookmarks = meta.get("bookmarks", [])
         if 0 <= index < len(bookmarks):
             bookmarks[index]["label"] = label
-        self._executor.submit(self._save_metadata)
+        self._bookmarks_changed(local_id)
         return bookmarks
 
     def delete_bookmark(self, local_id: str, index: int) -> list:
@@ -1129,8 +1273,17 @@ class RouteStore:
         if 0 <= index < len(bookmarks):
             bookmarks.pop(index)
         meta["bookmarks"] = bookmarks
-        self._executor.submit(self._save_metadata)
+        self._bookmarks_changed(local_id)
         return bookmarks
+
+    def _bookmarks_changed(self, local_id: str):
+        """Patch the listed route's bookmarks (all _build_route derives from
+        them) and persist, so a reload and the client's indices see the
+        server's list without waiting for the next scan."""
+        route = self._routes.get(self._local_id_map.get(local_id))
+        if route is not None:
+            route["bookmarks"] = self._meta_to_internal(local_id).get("bookmarks")
+        self._save_metadata()
 
     def get_recycled_routes(self) -> list[dict]:
         """Return route dicts for hidden and invalid routes (recycled bin).
@@ -1140,9 +1293,10 @@ class RouteStore:
         - Routes with maxqlog < 1 and no distance (stubs) → recycled_reason: "invalid"
         - Scanned routes with no wall_time_nanos → recycled_reason: "invalid"
 
-        Not-yet-enriched routes (present in _raw but absent from _metadata) are
-        NOT recycled: they lack wall_time_nanos only because enrichment hasn't
-        run yet, and get_pending_route_ids() surfaces them as pending cards.
+        Not-yet-enriched routes (no metadata entry, or one not parsed from a log,
+        see _is_log_parsed) are NOT recycled: they lack wall_time_nanos only
+        because enrichment hasn't run yet, and get_pending_route_ids() surfaces
+        them as pending cards.
         Treating them as invalid made the same route show as "Scanning…" in
         Recent and "Invalid" in Recycled simultaneously.
 
@@ -1158,7 +1312,7 @@ class RouteStore:
                 route["hidden_at"] = self._hidden[local_id]
             elif route["maxqlog"] < 1 and not route.get("distance_m"):
                 route["recycled_reason"] = "invalid"
-            elif local_id in self._metadata and not internal.get("wall_time_nanos"):
+            elif self._is_log_parsed(local_id) and not internal.get("wall_time_nanos"):
                 route["recycled_reason"] = "invalid"
             else:
                 continue  # valid route, or pending (unscanned) — skip
@@ -1216,6 +1370,8 @@ class RouteStore:
             existing = self._metadata.get(local_id, {})
             entry = self._log_to_metadata_entry(local_id, log_meta)
             self._preserve_user_fields(existing, entry)
+            if not log_meta.get("gps_time"):
+                entry["gps_enrich_attempted"] = True
             self._metadata[local_id] = entry
             self._rebuild_routes()
             self._save_metadata()

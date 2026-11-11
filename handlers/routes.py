@@ -1,17 +1,19 @@
 import asyncio
+import concurrent.futures
 import json
 import logging
+import math
 import subprocess
-import time
-from pathlib import Path
+import threading
 
 from aiohttp import web
 
-from handler_helpers import get_route_or_404
+from handler_helpers import error_response, get_route_or_404, parse_json
+from handlers.middleware import is_onroad
 from log_parser import _generate_coords_json, _generate_events_json
 from route_helpers import _base_url, _clean_route, _resolve_local_id, _route_bookmarks, _route_engaged_distance, _route_timeline_summary, _set_route_url
 from route_store import _route_counter
-from storage_management import DOWNLOAD_FILES, build_download_tar
+from storage_management import DOWNLOAD_FILES, download_file_list, write_download_tar
 
 logger = logging.getLogger("connect")
 
@@ -38,22 +40,28 @@ async def handle_routes_list(request: web.Request) -> web.Response:
     routes = await store.async_scan()
 
     tab = request.query.get("filter", "recent")
-    limit = int(request.query.get("limit", 5))
-    offset = max(0, int(request.query.get("offset", 0)))
-    before_counter = int(request.query.get("before_counter", 999999999))
+    try:
+        limit = int(request.query.get("limit", 5))
+        offset = max(0, int(request.query.get("offset", 0)))
+        before_counter = int(request.query.get("before_counter", 999999999))
 
-    # GPS date range filter (applies to all tabs)
-    after_gps = request.query.get("after_gps")
-    before_gps = request.query.get("before_gps")
-    after_gps = float(after_gps) if after_gps else None
-    before_gps = float(before_gps) if before_gps else None
+        # GPS date range filter (applies to all tabs)
+        after_gps = request.query.get("after_gps")
+        before_gps = request.query.get("before_gps")
+        after_gps = float(after_gps) if after_gps else None
+        before_gps = float(before_gps) if before_gps else None
+    except ValueError:
+        return error_response("limit, offset and before_counter must be integers; "
+                              "after_gps and before_gps numbers")
 
     def _gps_in_range(local_id: str) -> bool:
-        """Check if route's gps_time falls within the requested date range."""
+        """Check if route's gps_time falls within the requested date range.
+        A route without GPS time cannot be placed in a window, so it is in
+        range only when no bounds are given."""
         meta = store._metadata.get(local_id, {})
         gps_time = meta.get("gps_time")
         if not gps_time:
-            return False
+            return not (after_gps or before_gps)
         if after_gps and gps_time < after_gps:
             return False
         if before_gps and gps_time > before_gps:
@@ -163,7 +171,10 @@ async def handle_routes_segments(request: web.Request) -> web.Response:
     routes = await store.async_scan()
 
     route_str = request.query.get("route_str", "")
-    limit = int(request.query.get("limit", 100))
+    try:
+        limit = int(request.query.get("limit", 100))
+    except ValueError:
+        return error_response("limit must be an integer")
 
     # On-demand enrichment when viewing a specific route
     if route_str:
@@ -229,34 +240,38 @@ async def handle_route_get(request: web.Request) -> web.Response:
 
     # Only report events as cached if route is fully enriched — stale events.json
     # from a previous session shouldn't bypass the Enrich button for re-scanned routes
-    max_seg = route.get("maxqlog", 0)
     events_cached = meta.get("enriched", False) and all(
-        (store.data_dir / f"{local_id}--{i}" / "events.json").exists()
-        for i in range(max_seg + 1)
+        (store.data_dir / f"{local_id}--{seg['number']}" / "events.json").exists()
+        for seg in route["_segments"]
     )
 
     # Opportunistic: compute distance-based engagement % if coords + events are
     # cached. Migration: legacy time-based values (no engagement_metric_version)
-    # are recomputed. Version is stamped even when no GPS is available so that
-    # routes without coords don't re-trigger compute on every view. When migrating
-    # without coords, clear the stale time-based pct so the API hides the value.
+    # are recomputed; when migrating without coords, clear the stale time-based
+    # pct so the API hides the value. A missing pct is recomputed on each view,
+    # because coords.json is generated lazily by a parallel request and may
+    # appear later; the store is only rebuilt and saved when a value changes.
     if events_cached and meta:
         is_legacy = meta.get("engagement_metric_version") != 2
         needs_compute = is_legacy or meta.get("engagement_pct") is None
         if needs_compute:
             engaged_m, total_m = _route_engaged_distance(store, route)
+            pct = meta.get("engagement_pct")
             if total_m > 0:
-                meta["engagement_pct"] = round(engaged_m / total_m * 100)
+                pct = round(engaged_m / total_m * 100)
             elif is_legacy:
-                meta["engagement_pct"] = None
-            meta["engagement_metric_version"] = 2
-            store._rebuild_routes()
-            store._save_metadata()
-            route = store.get_route(route_name)
+                pct = None
+            if pct != meta.get("engagement_pct") or is_legacy:
+                meta["engagement_pct"] = pct
+                meta["engagement_metric_version"] = 2
+                store._rebuild_routes()
+                store._save_metadata()
+                route = store.get_route(route_name)
 
-        # Geocode in background — don't block the response (Nominatim rate limit = 2+ sec)
+        # Geocode in background — don't block the response (Nominatim rate limit = 2+ sec).
+        # Nothing is submitted while the reverse-geocode setting is off.
         needs_geocode = meta.get("start_address") is None or meta.get("end_address") is None
-        if needs_geocode and meta.get("gps_coordinates"):
+        if needs_geocode and meta.get("gps_coordinates") and store.reverse_geocode_enabled:
             loop = asyncio.get_event_loop()
             loop.run_in_executor(None, store.geocode_route, local_id)
 
@@ -297,8 +312,11 @@ async def handle_route_get(request: web.Request) -> web.Response:
 async def handle_route_enrich(request: web.Request) -> web.Response:
     """POST /v1/route/{routeName}/enrich — enrich or re-enrich a route.
 
-    Clears cached events.json/coords.json so they regenerate with latest
-    parser code. Re-runs metadata enrichment from rlog.
+    Clears cached events.json/coords.json so they regenerate with the current
+    parser code, then runs store.ensure_enriched: unless the car is onroad,
+    a route not yet fully enriched gets its metadata entry rebuilt from a log
+    parse (segment 0 qlog, rlog fallback, later segments for a GPS fix). An
+    already-enriched route keeps its metadata.
 
     Note: engagement % and geocoding happen after the frontend fetches
     events/coords (which regenerates the derived files from rlogs).
@@ -350,7 +368,6 @@ async def handle_route_files(request: web.Request) -> web.Response:
     base = _base_url(request)
     dongle_id = route["dongle_id"]
     route_date = route["fullname"].split("/")[-1]
-    local_id = route["_local_id"]
 
     # Build file lists — one entry per segment index (0 to maxqlog)
     max_seg = route["maxqlog"]
@@ -427,7 +444,9 @@ async def handle_route_note(request: web.Request) -> web.Response:
     """POST /v1/route/{routeName}/note — set or update a route note"""
     store = request.app["store"]
     local_id = _resolve_local_id(store, request)
-    body = await request.json()
+    body = await parse_json(request)
+    if not isinstance(body, dict):
+        return error_response("body must be a JSON object")
     note = body.get("note", "")
     store.set_note(local_id, note)
     return web.json_response({"status": "ok"})
@@ -464,12 +483,19 @@ async def handle_route_bookmark_add(request: web.Request) -> web.Response:
     """POST /v1/route/{routeName}/bookmark — add a bookmark"""
     store = request.app["store"]
     local_id = _resolve_local_id(store, request)
-    body = await request.json()
-    time_sec = body.get("time_sec", 0)
-    label = body.get("label", "").strip()
-    if not label:
+    body = await parse_json(request)
+    if not isinstance(body, dict):
+        return error_response("body must be a JSON object")
+    label = body.get("label")
+    if not isinstance(label, str) or not label.strip():
         raise web.HTTPBadRequest(text=json.dumps({"error": "label is required"}))
-    bookmarks = store.add_bookmark(local_id, float(time_sec), label)
+    try:
+        time_sec = float(body.get("time_sec", 0))
+    except (TypeError, ValueError):
+        return error_response("time_sec must be a number")
+    if not math.isfinite(time_sec):
+        return error_response("time_sec must be a number")
+    bookmarks = store.add_bookmark(local_id, time_sec, label.strip())
     return web.json_response({"bookmarks": bookmarks})
 
 
@@ -477,12 +503,17 @@ async def handle_route_bookmark_update(request: web.Request) -> web.Response:
     """PUT /v1/route/{routeName}/bookmark/{index} — update a bookmark label"""
     store = request.app["store"]
     local_id = _resolve_local_id(store, request)
-    index = int(request.match_info["index"])
-    body = await request.json()
-    label = body.get("label", "").strip()
-    if not label:
+    try:
+        index = int(request.match_info["index"])
+    except ValueError:
+        return error_response("bookmark index must be an integer")
+    body = await parse_json(request)
+    if not isinstance(body, dict):
+        return error_response("body must be a JSON object")
+    label = body.get("label")
+    if not isinstance(label, str) or not label.strip():
         raise web.HTTPBadRequest(text=json.dumps({"error": "label is required"}))
-    bookmarks = store.update_bookmark(local_id, index, label)
+    bookmarks = store.update_bookmark(local_id, index, label.strip())
     return web.json_response({"bookmarks": bookmarks})
 
 
@@ -490,7 +521,10 @@ async def handle_route_bookmark_delete(request: web.Request) -> web.Response:
     """DELETE /v1/route/{routeName}/bookmark/{index} — delete a bookmark"""
     store = request.app["store"]
     local_id = _resolve_local_id(store, request)
-    index = int(request.match_info["index"])
+    try:
+        index = int(request.match_info["index"])
+    except ValueError:
+        return error_response("bookmark index must be an integer")
     bookmarks = store.delete_bookmark(local_id, index)
     return web.json_response({"bookmarks": bookmarks})
 
@@ -532,17 +566,48 @@ async def handle_route_download(request: web.Request) -> web.Response:
         except ValueError:
             raise web.HTTPBadRequest(text=json.dumps({"error": "Invalid segments parameter"}))
 
-    loop = asyncio.get_event_loop()
-    buf = await loop.run_in_executor(None, build_download_tar, store, local_id, file_types, segments)
-
-    if not buf:
+    files = download_file_list(store, local_id, file_types, segments)
+    if not files:
         raise web.HTTPNotFound(text=json.dumps({"error": "No matching files found"}))
 
     safe_name = local_id.replace("/", "_")
-    return web.Response(
-        body=buf.read(),
-        content_type="application/gzip",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}.tar.gz"'},
+    resp = web.StreamResponse(headers={
+        "Content-Type": "application/gzip",
+        "Content-Disposition": f'attachment; filename="{safe_name}.tar.gz"',
+    })
+    await resp.prepare(request)
+
+    loop = asyncio.get_running_loop()
+    stop = threading.Event()
+
+    def send(chunk: bytes):
+        # Blocks the worker until the chunk is written out (backpressure).
+        fut = asyncio.run_coroutine_threadsafe(resp.write(chunk), loop)
+        while True:
+            try:
+                return fut.result(timeout=1)
+            except concurrent.futures.TimeoutError:
+                if stop.is_set():
+                    fut.cancel()
+                    raise ConnectionAbortedError("download handler stopped")
+
+    try:
+        await loop.run_in_executor(None, write_download_tar, files, send)
+    except ConnectionError as e:
+        logger.info("Download of %s stopped: %s", local_id, e)
+        return resp
+    finally:
+        stop.set()
+    await resp.write_eof()
+    return resp
+
+
+def _onroad_refusal() -> web.Response:
+    """Same 409 body as onroad_guard_middleware, for on-demand generation."""
+    return web.json_response(
+        {"error": "Vehicle is driving — this action is unavailable onroad",
+         "isOnroad": True},
+        status=409,
     )
 
 
@@ -569,7 +634,10 @@ async def handle_connectdata(request: web.Request) -> web.Response:
 
     fullname = f"{dongle_id}/{route_date}"
     store = request.app["store"]
-    seg_int = int(segment)
+    try:
+        seg_int = int(segment)
+    except ValueError:
+        return error_response("segment must be an integer")
 
     # Derived files: generate from qlog (preferred, ~400KB) or rlog (fallback, ~8MB)
     if filename in derived:
@@ -583,6 +651,10 @@ async def handle_connectdata(request: web.Request) -> web.Response:
                 return web.json_response(json.loads(cache_path.read_text()))
             except Exception:
                 pass
+
+        # Cache miss means a log parse; not while driving.
+        if is_onroad():
+            return _onroad_refusal()
 
         # Prefer qlog (tiny, has all state/GPS messages) over rlog (huge)
         log_file = (store.resolve_segment_path(fullname, seg_int, "qlog.zst")
@@ -622,6 +694,9 @@ async def handle_connectdata(request: web.Request) -> web.Response:
                 sprite_path = qcam.parent / cache_name
                 if sprite_path.exists() and sprite_path.stat().st_size > 1000:
                     file_path = sprite_path
+                elif is_onroad():
+                    # No cached sprite: generating one is an ffmpeg run.
+                    return _onroad_refusal()
                 else:
                     loop = asyncio.get_event_loop()
                     seeks = [str(seek_val)] if seek_val > 0 else ["0"]

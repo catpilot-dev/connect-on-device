@@ -45,6 +45,27 @@ def _resolve_local_id(store, request: web.Request) -> str:
     return local_id
 
 
+def _parse_segments(seg_str: str, max_seg: int) -> list[int]:
+    """Parse a segment spec ("3", "0-5", "0,1,3") into a sorted list of the
+    segment numbers it names within 0..max_seg. Raises HTTPBadRequest when
+    malformed. Ranges are clamped before they are expanded.
+    """
+    seg_nums = set()
+    try:
+        for part in seg_str.split(","):
+            if "-" in part:
+                lo, hi = part.split("-", 1)
+                seg_nums.update(range(max(int(lo), 0), min(int(hi), max_seg) + 1))
+            else:
+                n = int(part)
+                if 0 <= n <= max_seg:
+                    seg_nums.add(n)
+    except ValueError:
+        raise web.HTTPBadRequest(text=json.dumps({"error": f"Invalid segments: {seg_str!r}"}),
+                                 content_type="application/json")
+    return sorted(seg_nums)
+
+
 def _route_engaged_distance(store, route: dict) -> tuple[float, float]:
     """Compute engaged_m and total_m for a route by integrating GPS distance
     across engagement intervals.

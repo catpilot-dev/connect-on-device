@@ -18,7 +18,7 @@ from aiohttp import web
 from config import (PLUGINS_RUNTIME_DIR, PLUGINS_REPO_DIR, OPENPILOT_DIR,
                      BUILD_HASH_FILE, PLUGIND_API_URL)
 from handler_helpers import error_response, read_param, write_param, read_plugin_param, write_plugin_param
-from .params import MAPD_PARAM_KEYS, update_mapd_settings
+from .updates import _get_target_branch
 
 logger = logging.getLogger("connect")
 
@@ -28,7 +28,7 @@ DEFAULT_PLUGIN_REPO_URL = 'https://github.com/catpilot-dev/plugins'
 
 # Display sort order for plugin list
 _SORT_ORDER = {
-  'model_selector': -3, 'lane_centering': -2, 'speedlimitd': -1,
+  'model_selector': -3, 'lane_keeping': -2, 'speedlimitd': -1,
   'mapd': 0, 'bmw_e9x_e8x': 1, 'c3_compat': 2,
 }
 
@@ -44,6 +44,11 @@ def _plugind_get(path: str) -> list | dict | None:
       return json.loads(resp.read())
   except Exception:
     return None
+
+
+async def _plugind_call(func, path: str):
+  """Run a blocking plugind request off the event loop."""
+  return await asyncio.get_running_loop().run_in_executor(None, func, path)
 
 
 def _plugind_put(path: str) -> dict | None:
@@ -229,7 +234,7 @@ def _scan_plugins_filesystem():
 async def handle_plugins_get(request: web.Request) -> web.Response:
   """GET /v1/plugins — list plugins, proxying through plugind when available."""
   # Try plugind API first (authoritative source of enabled/loaded state)
-  plugind_data = _plugind_get('/v1/plugins')
+  plugind_data = await _plugind_call(_plugind_get, '/v1/plugins')
   if plugind_data is not None and isinstance(plugind_data, list):
     plugins = _enrich_from_plugind(plugind_data)
   else:
@@ -250,6 +255,8 @@ async def handle_plugin_toggle(request: web.Request) -> web.Response:
     return error_response(f"Plugin '{plugin_id}' not found", 404)
   if not os.path.exists(os.path.join(plugin_dir, 'plugin.json')):
     return error_response(f"Plugin '{plugin_id}' has no plugin.json", 400)
+  if os.path.exists(os.path.join(plugin_dir, '.enforced')):
+    return error_response(f"Plugin '{plugin_id}' is enforced and cannot be toggled", 409)
 
   # Determine current state and desired state
   marker = os.path.join(plugin_dir, '.disabled')
@@ -258,16 +265,20 @@ async def handle_plugin_toggle(request: web.Request) -> web.Response:
 
   # Try plugind API for immediate effect
   if want_enable:
-    result = _plugind_put(f'/v1/plugins/{plugin_id}/enable')
+    result = await _plugind_call(_plugind_put, f'/v1/plugins/{plugin_id}/enable')
   else:
-    result = _plugind_put(f'/v1/plugins/{plugin_id}/disable')
+    result = await _plugind_call(_plugind_put, f'/v1/plugins/{plugin_id}/disable')
 
   if result is not None:
     enabled = result.get('enabled', want_enable)
   else:
-    # Fallback: toggle filesystem marker directly
+    # Fallback: toggle filesystem marker directly. plugind may have acted
+    # before its reply timed out, so the marker can already be in place.
     if currently_disabled:
-      os.remove(marker)
+      try:
+        os.remove(marker)
+      except FileNotFoundError:
+        pass
       enabled = True
     else:
       with open(marker, 'w') as f:
@@ -322,10 +333,6 @@ async def handle_plugin_param(request: web.Request) -> web.Response:
 
   write_plugin_param(plugin_id, key, raw)
 
-  # Sync MapdSettings JSON if this is a mapd param
-  if key in MAPD_PARAM_KEYS:
-    update_mapd_settings()
-
   return web.json_response({"status": "ok", "key": key, "value": value})
 
 
@@ -368,11 +375,15 @@ async def handle_plugin_repo_set(request: web.Request) -> web.Response:
 
 
 async def handle_plugin_repo_install(request: web.Request) -> web.Response:
-  """POST /v1/plugins/repo/install — git clone/pull + run install.sh."""
+  """POST /v1/plugins/repo/install — git clone/pull + run install.sh.
+
+  Follows catpilot's branch, like the update banner (updates._get_target_branch).
+  """
   url = read_param('PluginRepoUrl') or DEFAULT_PLUGIN_REPO_URL
 
   try:
     is_clone = False
+    branch = await _get_target_branch()
     if os.path.isdir(os.path.join(PLUGINS_REPO_DIR, '.git')):
       proc = await asyncio.create_subprocess_exec(
         'git', '-C', PLUGINS_REPO_DIR, 'rev-parse', 'HEAD',
@@ -381,9 +392,35 @@ async def handle_plugin_repo_install(request: web.Request) -> web.Response:
       stdout, _ = await proc.communicate()
       head_before = stdout.decode().strip()
 
-      logger.info("Plugin repo: fetching %s", url)
+      proc = await asyncio.create_subprocess_exec(
+        'git', '-C', PLUGINS_REPO_DIR, 'remote', 'get-url', 'origin',
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+      )
+      stdout, _ = await proc.communicate()
+      current_url = stdout.decode().strip()
+      if current_url != url:
+        logger.info("Plugin repo: origin %s -> %s", current_url or '(none)', url)
+        proc = await asyncio.create_subprocess_exec(
+          'git', '-C', PLUGINS_REPO_DIR, 'remote',
+          'set-url' if current_url else 'add', 'origin', url,
+          stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode != 0:
+          git_output = stdout.decode(errors='replace')
+          logger.error("Plugin repo remote update failed: %s", git_output)
+          return web.json_response({
+            'status': 'error',
+            'output': git_output,
+            'reboot_required': False,
+          }, status=500)
+
+      # Explicit refspec: a single-branch clone only tracks the branch it was
+      # cloned with, so a plain `fetch origin` may never create origin/<branch>.
+      logger.info("Plugin repo: fetching %s (%s)", url, branch)
       proc = await asyncio.create_subprocess_exec(
         'git', '-C', PLUGINS_REPO_DIR, 'fetch', 'origin',
+        f'+refs/heads/{branch}:refs/remotes/origin/{branch}',
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
       )
       stdout, _ = await proc.communicate()
@@ -397,15 +434,15 @@ async def handle_plugin_repo_install(request: web.Request) -> web.Response:
         }, status=500)
 
       proc = await asyncio.create_subprocess_exec(
-        'git', '-C', PLUGINS_REPO_DIR, 'reset', '--hard', 'origin/main',
+        'git', '-C', PLUGINS_REPO_DIR, 'reset', '--hard', f'origin/{branch}',
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
       )
     else:
       is_clone = True
       head_before = None
-      logger.info("Plugin repo: cloning %s", url)
+      logger.info("Plugin repo: cloning %s (%s)", url, branch)
       proc = await asyncio.create_subprocess_exec(
-        'git', 'clone', '--depth=1', url, PLUGINS_REPO_DIR,
+        'git', 'clone', '--depth=1', '-b', branch, url, PLUGINS_REPO_DIR,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
       )
     stdout, _ = await proc.communicate()

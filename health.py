@@ -200,8 +200,9 @@ def check_route_store(store) -> dict:
     try:
         route_count = len(store._routes) if hasattr(store, "_routes") else 0
         hidden_count = len(store._hidden) if hasattr(store, "_hidden") else 0
-        pending = sum(1 for lid in store._raw
-                      if lid not in store._metadata) if hasattr(store, "_metadata") else 0
+        # Same set the route list shows as pending: hidden routes and
+        # single-segment stubs are never enriched, so they don't count.
+        pending = len(store.get_pending_route_ids())
 
         info = f"{route_count} routes, {hidden_count} hidden, {pending} unenriched"
         if pending > 20:
@@ -289,7 +290,10 @@ def run_periodic_checks(store=None, static_dir: str = None) -> list[dict]:
     if static_dir:
         results.append(check_stale_assets(static_dir))
 
-    _last_results = results
+    # Startup-only checks (binaries, paths) stay reported until a later run
+    # of the same check replaces them.
+    rerun = {r["name"] for r in results}
+    _last_results = [r for r in _last_results if r["name"] not in rerun] + results
     _last_run = time.time()
 
     # Only log issues

@@ -1,6 +1,5 @@
 """CORS and onroad-safety middleware for aiohttp."""
 
-import json
 import logging
 import re
 
@@ -18,7 +17,7 @@ async def cors_middleware(request, handler):
     else:
         resp = await handler(request)
     resp.headers["Access-Control-Allow-Origin"] = "*"
-    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
     return resp
 
@@ -30,14 +29,17 @@ async def cors_middleware(request, handler):
 _ONROAD_FORBIDDEN = re.compile(
     r"^/v1/("
     r"device/(reboot|poweroff|language)"
-    r"|software/(download|install|branch|uninstall|prepare-plugins|venv-sync)"
+    r"|software/(download|install|branch|uninstall)"
     r"|models/(swap|download)"
     r"|updates/apply"
     r"|plugins/"          # toggle, param, repo, repo/install
-    r"|screencast/"       # takes over the C3 display and restarts the UI
     r"|route/[^/]+/hud/prerender"  # heavy headless render — competes with driving stack
     r"|route/[^/]+/clips"          # queues a hardware encode job and pins footage
     r"|clips/"                     # deleting a clip is a storage change, not a driving-time action
+    r"|route/[^/]+/screenshot"     # HEVC -> mp4 mux, frame decode and log parse
+    r"|route/[^/]+/scan"           # qlog parse of every segment
+    r"|mapd/update"                # replaces the running mapd binary
+    r"|mapd/tiles/(?!cancel$)"     # speedlimitd reads the tiles while driving; cancel stays open
     r")"
 )
 
@@ -61,22 +63,36 @@ _ONROAD_FORBIDDEN_READ = re.compile(
     r"|camera/"          # HEVC -> mp4 mux (ffmpeg)
     r"|mjpeg"            # continuous ffmpeg transcode
     r"|qcamera"          # qcamera.m3u8 + qcamera_hls/ segments (ffmpeg)
+    r"|hud/video"        # finished HUD render download, same cost as a clip download
     r")"
     r"|clips/[^/]+"      # finished-clip download
+    r"|dashboard/telemetry/"  # log parse per segment
     r")"
 )
 
 
 def is_onroad() -> bool:
-    """True when openpilot reports the vehicle is driving."""
+    """True when openpilot reports the vehicle is driving.
+
+    openpilot writes only IsOffroad since "single IsOffroad param"; IsOnroad
+    is the fallback for older bases that predate it.
+    """
+    offroad = read_param("IsOffroad")
+    if offroad:
+        return offroad != "1"
     return read_param("IsOnroad") == "1"
 
 
 @web.middleware
 async def onroad_guard_middleware(request, handler):
+    # Match the route's pattern, not the request path: an encoded slash in a
+    # path variable ("dongle%2Fdate") decodes into an extra path segment.
+    # Unmatched requests have no resource and end in a 404/405 anyway.
+    resource = request.match_info.route.resource
+    pattern = resource.canonical if resource is not None else ""
     blocked = (
-        (request.method in _MUTATING and _ONROAD_FORBIDDEN.match(request.path))
-        or (request.method in ("GET", "HEAD") and _ONROAD_FORBIDDEN_READ.match(request.path))
+        (request.method in _MUTATING and _ONROAD_FORBIDDEN.match(pattern))
+        or (request.method in ("GET", "HEAD") and _ONROAD_FORBIDDEN_READ.match(pattern))
     )
     if blocked and is_onroad():
         logger.warning("Refused %s %s — vehicle is onroad", request.method, request.path)

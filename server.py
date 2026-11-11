@@ -37,12 +37,6 @@ from handlers import (
     handle_hud_render_preview,
     handle_hud_prerender,
     handle_hud_progress,
-    handle_screencast_start,
-    handle_screencast_seek,
-    handle_screencast_pause,
-    handle_screencast_resume,
-    handle_screencast_stop,
-    handle_screencast_status,
     handle_hud_video,
     handle_me,
     handle_models_active,
@@ -66,8 +60,6 @@ from handlers import (
     handle_software_install,
     handle_software_branch,
     handle_software_uninstall,
-    handle_software_prepare_plugins,
-    handle_venv_sync,
     handle_preserved_routes,
     handle_route_delete,
     handle_route_download,
@@ -95,8 +87,6 @@ from handlers import (
     handle_share_signature,
     handle_spa,
     handle_storage,
-    handle_stub_empty_array,
-    handle_stub_error,
     handle_tile_cancel,
     handle_tile_delete,
     handle_tile_download,
@@ -139,12 +129,13 @@ logger = logging.getLogger("connect")
 # ─── Lifecycle hooks ──────────────────────────────────────────────────
 
 async def _cleanup_worker(app: web.Application):
-    """Periodic storage cleanup — runs every 5 minutes."""
+    """Periodic storage cleanup — runs every 5 minutes, off the event loop."""
     store: RouteStore = app["store"]
+    loop = asyncio.get_running_loop()
     while True:
         await asyncio.sleep(300)
         try:
-            result = run_cleanup(store)
+            result = await loop.run_in_executor(None, run_cleanup, store)
             if result["deleted"]:
                 logger.info("Cleanup: %s", result)
         except Exception:
@@ -169,14 +160,6 @@ async def _startup(app: web.Application):
     store.scan(force=True)
     logger.info("Route scan complete, %d routes found", len(store._routes))
 
-    # Clean up stale render HLS temp dir (persists on /data across reboots)
-    from config import COD_HLS_TMP_DIR
-    hls_tmp = Path(COD_HLS_TMP_DIR)
-    if hls_tmp.exists():
-        import shutil
-        shutil.rmtree(hls_tmp, ignore_errors=True)
-        logger.info("Cleaned up stale HLS temp dir")
-
     # Run startup health checks
     static_dir = str(app["static_dir"])
     run_startup_checks(static_dir=static_dir)
@@ -197,12 +180,17 @@ async def _startup(app: web.Application):
 
 
 async def _shutdown(app: web.Application):
-    """Clean shutdown — stop any active HUD stream and cleanup task."""
+    """Clean shutdown — cancel the background tasks started in _startup."""
     for name in ("cleanup_task", "health_task", "screenshot_task", "clip_task"):
         task = app.get(name)
         if task:
             task.cancel()
 
+
+
+async def _handle_health(request: web.Request) -> web.Response:
+    """GET /health — latest startup + periodic self-check results."""
+    return web.json_response(get_health_status())
 
 
 # ─── App factory ──────────────────────────────────────────────────────
@@ -270,28 +258,12 @@ def create_app(data_dir: str, static_dir: str) -> web.Application:
     app.router.add_get("/v1/route/{routeName}/hud/preview", handle_hud_render_preview)
     app.router.add_get("/v1/route/{routeName}/hud/video", handle_hud_video)
 
-    # Screencast: play fcamera on C3 screen, controlled from mobile
-    app.router.add_post("/v1/screencast/start", handle_screencast_start)
-    app.router.add_post("/v1/screencast/seek", handle_screencast_seek)
-    app.router.add_post("/v1/screencast/pause", handle_screencast_pause)
-    app.router.add_post("/v1/screencast/resume", handle_screencast_resume)
-    app.router.add_post("/v1/screencast/stop", handle_screencast_stop)
-    app.router.add_get("/v1/screencast/status", handle_screencast_status)
-
-    # Stubs for endpoints the frontend may query
-    app.router.add_get("/v1/devices/{dongleId}/athena_offline_queue", handle_stub_empty_array)
-    app.router.add_get("/v1/devices/{dongleId}/bootlogs", handle_stub_empty_array)
-    app.router.add_get("/v1/devices/{dongleId}/crashlogs", handle_stub_empty_array)
-    app.router.add_get("/v1/devices/{dongleId}/users", handle_stub_empty_array)
-    app.router.add_get("/v1/devices/{dongleId}/firehose_stats", handle_stub_error)
-    app.router.add_post("/v1/devices/{dongleId}/unpair", handle_stub_error)
+    # device record, storage and health
     app.router.add_get("/v1/devices/{dongleId}/", handle_device_get)
-    app.router.add_get("/v1/prime/subscription", handle_stub_error)
-    app.router.add_get("/v1/prime/subscribe_info", handle_stub_error)
     app.router.add_get("/v1/storage", handle_storage)
-    app.router.add_get("/health", lambda r: web.json_response(get_health_status()))
+    app.router.add_get("/health", _handle_health)
 
-    # BMW params
+    # openpilot params
     app.router.add_get("/v1/params", handle_params_get)
     app.router.add_post("/v1/params", handle_params_set)
     app.router.add_get("/v1/lateral-delay", handle_lateral_delay)
@@ -314,8 +286,6 @@ def create_app(data_dir: str, static_dir: str) -> web.Application:
     app.router.add_post("/v1/software/install", handle_software_install)
     app.router.add_post("/v1/software/branch", handle_software_branch)
     app.router.add_post("/v1/software/uninstall", handle_software_uninstall)
-    app.router.add_post("/v1/software/prepare-plugins", handle_software_prepare_plugins)
-    app.router.add_post("/v1/software/venv-sync", handle_venv_sync)
 
     # Model management
     app.router.add_get("/v1/models/active", handle_models_active)
@@ -404,7 +374,7 @@ def main():
     parser.add_argument("--port", type=int, default=80,
                         help="Server port (default: 80)")
     parser.add_argument("--host", default=None,
-                        help="Bind address (default: 0.0.0.0 + :: for dual-stack)")
+                        help="Bind address (default: 0.0.0.0, IPv4 only; an IPv6 address may be given)")
     parser.add_argument("--static-dir", default=None,
                         help="Static files directory (default: ./static next to server.py)")
     args = parser.parse_args()
@@ -426,19 +396,17 @@ def main():
     # Serve the legacy :8082 alongside the primary port so bookmarks and
     # scripts from before the port-80 switch keep working. Best-effort: a
     # busy compatibility port must never stop the real listener from starting.
-    hosts = host if isinstance(host, list) else [host]
     ports = [args.port] + ([DEFAULT_PORT] if args.port != DEFAULT_PORT else [])
     socks = []
     for port in ports:
-        for h in hosts:
-            try:
-                socks.append(_listen_socket(h, port))
-            except OSError as e:
-                if port == args.port:
-                    raise
-                logger.warning("  Compatibility port %d unavailable on %s: %s", port, h, e)
-    logger.info("  Listening:  %s  (IPv4 + IPv6)",
-                "  ".join(f"http://*:{p}" for p in sorted({s.getsockname()[1] for s in socks})))
+        try:
+            socks.append(_listen_socket(host, port))
+        except OSError as e:
+            if port == args.port:
+                raise
+            logger.warning("  Compatibility port %d unavailable on %s: %s", port, host, e)
+    logger.info("  Listening:  %s",
+                "  ".join(f"http://{host}:{p}" for p in sorted({s.getsockname()[1] for s in socks})))
 
     web.run_app(app, sock=socks, print=None)
 

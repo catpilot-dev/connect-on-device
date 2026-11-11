@@ -1,6 +1,5 @@
 """Tests for HTTP handlers — integration tests using pytest-aiohttp."""
 
-import json
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -494,24 +493,16 @@ class TestRouteSegments:
         assert isinstance(data, list)
 
 
-# ─── Stubs ──────────────────────────────────────────────────────────
+# ─── Removed comma-API stubs ────────────────────────────────────────
 
-class TestStubs:
+class TestRemovedStubs:
     @pytest.mark.asyncio
-    async def test_bootlogs_returns_empty_array(self, client):
+    async def test_removed_stub_paths_fall_through_to_json_404(self, client):
         c = await client
-        resp = await c.get("/v1/devices/test123/bootlogs")
-        assert resp.status == 200
-        data = await resp.json()
-        assert data == []
-
-    @pytest.mark.asyncio
-    async def test_crashlogs_returns_empty_array(self, client):
-        c = await client
-        resp = await c.get("/v1/devices/test123/crashlogs")
-        assert resp.status == 200
-        data = await resp.json()
-        assert data == []
+        for path in ("/v1/devices/test123/bootlogs", "/v1/prime/subscription"):
+            resp = await c.get(path)
+            assert resp.status == 404
+            assert await resp.json() == {"error": "Not found"}
 
 
 # ─── Route manifest redirect ───────────────────────────────────────
@@ -563,7 +554,6 @@ class TestOnroadGuard:
         ("post", "/v1/software/uninstall"),
         ("post", "/v1/models/swap"),
         ("post", "/v1/plugins/phone_gps/toggle"),
-        ("post", "/v1/screencast/start"),
         ("post", "/v1/route/000003e5--c904a8df49/hud/prerender"),
         ("post", "/v1/route/000003e5--c904a8df49/clips"),
         ("delete", "/v1/clips/evidence.mp4"),
@@ -573,7 +563,7 @@ class TestOnroadGuard:
     @pytest.mark.parametrize("method,path", BLOCKED)
     async def test_refused_while_onroad(self, client, method, path):
         c = await client
-        with patch("handlers.middleware.read_param", return_value="1"):
+        with patch("handlers.middleware.is_onroad", return_value=True):
             resp = await getattr(c, method)(path, json={})
         assert resp.status == 409, f"{path} was not refused while onroad"
         data = await resp.json()
@@ -584,7 +574,7 @@ class TestOnroadGuard:
     async def test_reaches_handler_while_offroad(self, client, method, path):
         """Offroad the guard must be transparent — any status but 409."""
         c = await client
-        with patch("handlers.middleware.read_param", return_value="0"):
+        with patch("handlers.middleware.is_onroad", return_value=False):
             resp = await getattr(c, method)(path, json={})
         assert resp.status != 409, f"{path} was refused while offroad"
 
@@ -609,7 +599,7 @@ class TestOnroadGuard:
     @pytest.mark.parametrize("path", BLOCKED_READS)
     async def test_heavy_reads_refused_while_onroad(self, client, path):
         c = await client
-        with patch("handlers.middleware.read_param", return_value="1"):
+        with patch("handlers.middleware.is_onroad", return_value=True):
             resp = await c.get(path)
         assert resp.status == 409, f"{path} was not refused while onroad"
 
@@ -617,7 +607,7 @@ class TestOnroadGuard:
     @pytest.mark.parametrize("path", BLOCKED_READS)
     async def test_heavy_reads_allowed_while_offroad(self, client, path):
         c = await client
-        with patch("handlers.middleware.read_param", return_value="0"):
+        with patch("handlers.middleware.is_onroad", return_value=False):
             resp = await c.get(path)
         assert resp.status != 409, f"{path} was refused while offroad"
 
@@ -625,7 +615,7 @@ class TestOnroadGuard:
     async def test_light_reads_are_never_blocked(self, client):
         """Browsing routes while a passenger must keep working."""
         c = await client
-        with patch("handlers.middleware.read_param", return_value="1"):
+        with patch("handlers.middleware.is_onroad", return_value=True):
             for path in ("/v1/storage", "/v1/devices/test123/routes"):
                 resp = await c.get(path)
                 assert resp.status != 409, path
@@ -633,7 +623,7 @@ class TestOnroadGuard:
     @pytest.mark.asyncio
     async def test_clip_listings_allowed_onroad(self, client):
         c = await client
-        with patch("handlers.middleware.read_param", return_value="1"):
+        with patch("handlers.middleware.is_onroad", return_value=True):
             for path in ("/v1/clips", "/v1/route/00000100--def456/clips"):
                 resp = await c.get(path)
                 assert resp.status != 409, path
@@ -642,6 +632,6 @@ class TestOnroadGuard:
     async def test_route_management_still_allowed_onroad(self, client):
         """Route data is not the car — deleting a bookmark must still work."""
         c = await client
-        with patch("handlers.middleware.read_param", return_value="1"):
+        with patch("handlers.middleware.is_onroad", return_value=True):
             resp = await c.delete("/v1/route/nonexistent--route/bookmark/0")
         assert resp.status != 409

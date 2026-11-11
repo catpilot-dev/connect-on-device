@@ -4,7 +4,7 @@ resolve_route_name, read_param, write_param."""
 import json
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
@@ -42,7 +42,6 @@ class TestErrorResponse:
 
 class TestReadWriteParam:
     def test_read_missing_returns_default(self, tmp_path):
-        from handler_helpers import PARAMS_DIR
         import handler_helpers
         handler_helpers.PARAMS_DIR = str(tmp_path)
         assert read_param("Nonexistent") == ""

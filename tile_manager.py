@@ -8,11 +8,9 @@ URL pattern: https://map-data.pfeifer.dev/offline/{lat}/{lon}.tar.gz
 """
 
 import logging
-import os
 import shutil
 import tarfile
 import threading
-import time
 import urllib.request
 from pathlib import Path
 
@@ -24,6 +22,14 @@ OSM_OFFLINE = OSM_BASE / "offline"
 OSM_TMP = OSM_BASE / "tmp"
 
 TILE_URL = "https://map-data.pfeifer.dev/offline/{lat}/{lon}.tar.gz"
+# Per socket operation, so a stalled connection fails instead of hanging.
+DOWNLOAD_TIMEOUT = 30
+CHUNK_SIZE = 64 * 1024
+
+
+class DownloadCancelled(Exception):
+    pass
+
 
 # Module-level download state (polled by API)
 _state = {
@@ -83,10 +89,10 @@ def get_downloaded_tiles() -> list[dict]:
 
 
 def get_storage_info() -> dict:
-    """Get total OSM storage usage."""
+    """Get storage used by offline tiles (not the mapd binary or its backups)."""
     total = 0
-    if OSM_BASE.is_dir():
-        for f in OSM_BASE.rglob("*"):
+    if OSM_OFFLINE.is_dir():
+        for f in OSM_OFFLINE.rglob("*"):
             if f.is_file():
                 total += f.stat().st_size
 
@@ -109,20 +115,32 @@ def download_tile(lat: int, lon: int) -> bool:
 
     try:
         logger.info("Downloading tile %d,%d from %s", lat, lon, url)
-        urllib.request.urlretrieve(url, str(tmp_file))
+        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as resp, \
+                open(tmp_file, "wb") as f:
+            while True:
+                with _state_lock:
+                    if _state["cancelled"]:
+                        raise DownloadCancelled()
+                chunk = resp.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                f.write(chunk)
 
         # Extract to OSM base — tar entries have relative paths like offline/lat/lon/...
         logger.info("Extracting tile %d,%d", lat, lon)
+        base = OSM_BASE.resolve()
         with tarfile.open(str(tmp_file), "r:gz") as tar:
-            # Security: check for path traversal
             for member in tar.getmembers():
-                if member.name.startswith("/") or ".." in member.name:
+                if not (base / member.name).resolve().is_relative_to(base):
                     raise ValueError(f"Unsafe tar entry: {member.name}")
-            tar.extractall(path=str(OSM_BASE))
+            tar.extractall(path=str(OSM_BASE), filter="data")
 
         logger.info("Tile %d,%d extracted successfully", lat, lon)
         return True
 
+    except DownloadCancelled:
+        logger.info("Tile %d,%d download cancelled", lat, lon)
+        raise
     except Exception as e:
         logger.error("Failed to download tile %d,%d: %s", lat, lon, e)
         raise
@@ -136,19 +154,14 @@ def download_tile(lat: int, lon: int) -> bool:
 def download_tiles(tile_list: list[dict]) -> None:
     """Download multiple tiles sequentially with progress tracking.
 
-    Called in a background thread. Updates _state for polling.
+    Called in a background thread after claim_download() succeeded; the
+    cancelled flag is reset by the claim, not here, so a cancel issued before
+    the thread got going is still honoured. Updates _state for polling.
     tile_list: [{lat, lon}, ...]
     """
-    global _state
     with _state_lock:
-        _state = {
-            "active": True,
-            "total": len(tile_list),
-            "done": 0,
-            "current": None,
-            "error": None,
-            "cancelled": False,
-        }
+        _state.update(active=True, total=len(tile_list), done=0,
+                      current=None, error=None)
 
     for tile in tile_list:
         with _state_lock:
@@ -159,6 +172,11 @@ def download_tiles(tile_list: list[dict]) -> None:
 
         try:
             download_tile(tile["lat"], tile["lon"])
+        except DownloadCancelled:
+            with _state_lock:
+                _state["active"] = False
+                _state["current"] = None
+            return
         except Exception as e:
             with _state_lock:
                 _state["error"] = f"Tile {tile['lat']},{tile['lon']}: {e}"
@@ -171,6 +189,29 @@ def download_tiles(tile_list: list[dict]) -> None:
     with _state_lock:
         _state["active"] = False
         _state["current"] = None
+
+
+def claim_download(total: int) -> bool:
+    """Atomically mark a download as active. False if one already is."""
+    global _state
+    with _state_lock:
+        if _state["active"]:
+            return False
+        _state = {
+            "active": True,
+            "total": total,
+            "done": 0,
+            "current": None,
+            "error": None,
+            "cancelled": False,
+        }
+        return True
+
+
+def release_download() -> None:
+    """Undo claim_download() when the download could not be started."""
+    with _state_lock:
+        _state["active"] = False
 
 
 def cancel_download() -> None:

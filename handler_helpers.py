@@ -1,6 +1,8 @@
-"""Shared handler utilities to reduce boilerplate in handlers.py."""
+"""Shared handler utilities to reduce boilerplate in the handlers/ modules."""
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from aiohttp import web
@@ -51,9 +53,36 @@ def read_param(key, default=""):
         return default
 
 
+def _atomic_write(path: Path, value: str):
+    """Replace path's content atomically, as openpilot's Params does: a reader
+    (or a power loss) sees the old value or the new one, never an empty file."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp_value_")
+    try:
+        os.fchmod(fd, 0o644)  # mkstemp creates 0600
+        with os.fdopen(fd, "w") as f:
+            f.write(value)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
 def write_param(key, value):
     """Write a value to an openpilot param file."""
-    Path(f"{PARAMS_DIR}/{key}").write_text(str(value))
+    _atomic_write(Path(f"{PARAMS_DIR}/{key}"), str(value))
 
 
 def read_plugin_param(plugin_id, key, default=""):
@@ -68,4 +97,4 @@ def write_plugin_param(plugin_id, key, value):
     """Write a plugin param to plugins runtime data dir."""
     data_dir = Path(f"{PLUGINS_RUNTIME_DIR}/{plugin_id}/data")
     data_dir.mkdir(parents=True, exist_ok=True)
-    (data_dir / key).write_text(str(value))
+    _atomic_write(data_dir / key, str(value))

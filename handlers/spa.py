@@ -5,6 +5,10 @@ from pathlib import Path
 
 from aiohttp import web
 
+# Unmatched paths here are missing endpoints (or the wrong method), not
+# client-side routes: answer them in JSON, never with index.html.
+_API_PREFIXES = ("/v1/", "/v1.1/", "/v2/", "/connectdata/", "/ws/")
+
 # Content types for pre-compressed assets
 _MIME = {
     ".js": "application/javascript",
@@ -39,6 +43,8 @@ def _serve_with_gzip(file_path: Path, request: web.Request) -> web.Response:
 
 async def handle_spa(request: web.Request) -> web.Response:
     """Serve static files if they exist, otherwise the SPA index.html."""
+    if request.path.startswith(_API_PREFIXES):
+        return web.json_response({"error": "Not found"}, status=404)
     static_dir: Path = request.app["static_dir"]
     req_path = request.match_info.get("path", "")
 

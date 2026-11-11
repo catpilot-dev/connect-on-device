@@ -6,7 +6,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from handler_helpers import error_response, parse_json, read_param
+from handler_helpers import error_response, parse_json
 
 logger = logging.getLogger("connect")
 
@@ -136,7 +136,6 @@ async def handle_models_list(request: web.Request) -> web.Response:
 
     # Include download task status if active
     download_status = None
-    global _model_download_task
     if _model_download_task:
         proc = _model_download_task.get("proc")
         if proc and proc.poll() is None:

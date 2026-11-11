@@ -7,21 +7,9 @@ from aiohttp import web
 
 from handler_helpers import error_response, resolve_route_name
 from log_parser import extract_signal_catalog, extract_signal_data, extract_all_signals
+from route_helpers import _parse_segments
 
 logger = logging.getLogger("connect.signals")
-
-
-def _parse_segments(seg_str: str) -> list[int]:
-    """Parse segment specification: "3", "0-5", "0,1,3" → sorted list of ints."""
-    seg_nums = []
-    for part in seg_str.split(","):
-        part = part.strip()
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            seg_nums.extend(range(int(lo), int(hi) + 1))
-        else:
-            seg_nums.append(int(part))
-    return sorted(seg_nums)
 
 
 def _resolve_log_pairs(store, route_name, seg_nums):
@@ -54,7 +42,7 @@ async def handle_signal_catalog(request):
         return error_response(f"Route {route_name} not found", 404)
 
     seg_str = request.query.get("segments", "0")
-    seg_nums = _parse_segments(seg_str)
+    seg_nums = _parse_segments(seg_str, route["maxqlog"])
 
     pairs = _resolve_log_pairs(store, route_name, seg_nums)
     if not pairs:
@@ -80,7 +68,7 @@ async def handle_signal_data(request):
     if not route:
         return error_response(f"Route {route_name} not found", 404)
 
-    seg_nums = _parse_segments(seg_str)
+    seg_nums = _parse_segments(seg_str, route["maxqlog"])
     pairs = _resolve_log_pairs(store, route_name, seg_nums)
     if not pairs:
         return error_response("No log files found for requested segments", 404)
@@ -105,7 +93,7 @@ async def handle_signal_all(request):
     if not route:
         return error_response(f"Route {route_name} not found", 404)
 
-    seg_nums = _parse_segments(seg_str)
+    seg_nums = _parse_segments(seg_str, route["maxqlog"])
     pairs = _resolve_log_pairs(store, route_name, seg_nums)
     if not pairs:
         return error_response("No log files found for requested segments", 404)

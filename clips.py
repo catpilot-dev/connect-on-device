@@ -29,10 +29,16 @@ from pathlib import Path
 
 from config import ENCODERD_BIN, FFMPEG_BIN
 from handlers.middleware import is_onroad
-from screenshot_worker import _user_render_busy
-from storage_management import EMERGENCY_BYTES
+from storage_management import cleanup_thresholds
 
 log = logging.getLogger("connect")
+
+
+def _user_render_busy() -> bool:
+    """True while a user-triggered HUD prerender is starting or running."""
+    # Imported here: the handlers package imports this module.
+    from handlers.hud import render_busy
+    return render_busy()
 
 # =============================================================================
 # Store: sidecars, listing, naming
@@ -43,7 +49,6 @@ BITRATES_MBPS = (5, 8, 12)
 DEFAULT_BITRATE_MBPS = 8
 MAX_CLIP_SEC = 120
 MIN_CLIP_SEC = 1
-BOOKMARK_PAD_SEC = 30
 
 STATUS_QUEUED = "queued"
 STATUS_ENCODING = "encoding"
@@ -62,6 +67,12 @@ def default_filename(route_date: str, camera: str, start_sec: float, end_sec: fl
 # drop the connection); a quote or backslash would end its quoted filename
 # early. Non-ASCII stays allowed: clips may be named in any language.
 _FILENAME_FORBIDDEN = re.compile(r'[\x00-\x1f\x7f"\\/]')
+
+NAME_MAX_BYTES = 255
+# The longest file a clip's name becomes: encoderd's spool beside the hidden
+# temp output (pid up to PID_MAX_LIMIT's 7 digits), with room for the
+# collision suffix unique_filename may add.
+_LONGEST_DERIVED = ".{base}_999.mp4.encoderd-4194304.tmp"
 
 
 def validate_filename(name: str) -> str:
@@ -203,6 +214,7 @@ SEGMENT_SEC = 60
 FRAME_RATE = 20
 _CAMERA_BY_FILE = {v: k for k, v in CAMERAS.items()}
 _FRAME_COUNT_CACHE: dict[str, int] = {}
+_SEGMENT_SEC_CACHE: dict[str, tuple[tuple[int, int], float]] = {}  # path -> ((mtime_ns, size), sec)
 FRAME_COUNT_SETTLE_SEC = 60  # don't cache counts of files modified more recently than this
 
 
@@ -214,13 +226,44 @@ class ClipRequestError(ValueError):
         self.status = status
 
 
+def _segment_seconds(path: str) -> float | None:
+    """Real footage length of one segment file, or None if it cannot be had cheaply.
+
+    Cached by (mtime, size), so a listing re-measures a file only when it has
+    changed (segment_frame_count's own cache skips files still settling).
+    Never measured onroad: the listing stays available while driving.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _SEGMENT_SEC_CACHE.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    if is_onroad():
+        return None
+    try:
+        sec = segment_frame_count(path) / FRAME_RATE
+    except ClipRequestError:
+        return None
+    _SEGMENT_SEC_CACHE[path] = (key, sec)
+    return sec
+
+
 def available_ranges(route: dict) -> dict[str, list[list[int]]]:
-    """Per camera, merged [start_sec, end_sec] runs of consecutive recorded segments."""
+    """Per camera, merged [start_sec, end_sec] runs of consecutive recorded segments.
+
+    The last run ends at the camera's real footage, not the nominal segment
+    end; only that one segment file is measured.
+    """
     numbers: dict[str, list[int]] = {}
+    paths: dict[tuple[str, int], str] = {}
     for seg in route.get("_segments", []):
         for fname, cam in _CAMERA_BY_FILE.items():
             if fname in seg["files"]:
                 numbers.setdefault(cam, []).append(seg["number"])
+                paths[(cam, seg["number"])] = str(Path(seg["path"]) / fname)
     out: dict[str, list[list[int]]] = {}
     for cam, nums in numbers.items():
         runs: list[list[int]] = []
@@ -229,6 +272,10 @@ def available_ranges(route: dict) -> dict[str, list[list[int]]]:
                 runs[-1][1] = (n + 1) * SEGMENT_SEC
             else:
                 runs.append([n * SEGMENT_SEC, (n + 1) * SEGMENT_SEC])
+        last = max(nums)
+        real = _segment_seconds(paths[(cam, last)])
+        if real is not None:
+            runs[-1][1] = min(runs[-1][1], last * SEGMENT_SEC + math.floor(real))
         out[cam] = runs
     return out
 
@@ -310,9 +357,15 @@ def _free_bytes(store) -> int:
 
 
 def check_admission(store, estimate_bytes: int) -> None:
-    """Refuse a clip that would leave less than the emergency-cleanup line free."""
+    """Refuse a clip that would leave less than the emergency-cleanup line free.
+
+    The line is this disk's (cleanup_thresholds()), not the 10 GiB minimum: on
+    a large disk it sits above openpilot's deleter trigger, so a clip is never
+    what pushes the disk into the zone where saved routes get deleted.
+    """
     free = _free_bytes(store)
-    if free - estimate_bytes < EMERGENCY_BYTES:
+    _, emergency_line = cleanup_thresholds(store)
+    if free - estimate_bytes < emergency_line:
         raise ClipRequestError(
             409, f"Not enough free space: {free} bytes free, clip needs {estimate_bytes}")
 
@@ -388,6 +441,10 @@ def _validate_body(body: dict) -> tuple[float, float, list[str], float, str | No
             validate_filename(name + ".mp4")
         except ValueError:
             raise ClipRequestError(400, f"Invalid clip name: {name!r}") from None
+        for cam in cams:
+            base = f"{name}_{cam}" if len(cams) > 1 else name  # as build_requests names it
+            if len(_LONGEST_DERIVED.format(base=base).encode()) > NAME_MAX_BYTES:
+                raise ClipRequestError(400, "Clip name is too long")
     return start, end, cams, bitrate, name or None
 
 
@@ -444,8 +501,6 @@ ENCODE_RATE_SEC_PER_SEC = 8.1  # footage seconds per wall second: 120 s road, 8 
 PROBE_TIMEOUT_SEC = 10
 STDERR_TAIL_BYTES = 300  # how much of a failed encoder's stderr the sidecar error keeps
 
-ENCODER: str = "none"  # "encoderd" | "ffmpeg" | "none"; set once at startup by init_encoder()
-
 
 def _is_comma_device() -> bool:
     """True on a comma device (AGNOS marker, or openpilot's params directory)."""
@@ -477,10 +532,8 @@ def probe_encoder(encoderd_bin: str = ENCODERD_BIN) -> str:
 
 
 def init_encoder(encoderd_bin: str = ENCODERD_BIN) -> str:
-    """Probe once at startup and cache the result in ENCODER."""
-    global ENCODER
-    ENCODER = probe_encoder(encoderd_bin)
-    return ENCODER
+    """Probe once at startup; the caller keeps the result ("encoderd" | "ffmpeg" | "none")."""
+    return probe_encoder(encoderd_bin)
 
 
 def _clip_metadata(clip: dict) -> str:
@@ -538,7 +591,18 @@ async def _send_concat_list(proc: asyncio.subprocess.Process, inputs: list[str])
         proc.stdin.close()
 
 
-async def _await_exit(proc: asyncio.subprocess.Process, clip_store: ClipStore, filename: str,
+def _is_current(clip_store: ClipStore, clip: dict) -> bool:
+    """True if the sidecar on disk is still this clip's request.
+
+    Default names are deterministic, so a clip deleted and re-requested
+    leaves a sidecar of the same name that belongs to the new request; for
+    the old encode that counts as deleted.
+    """
+    side = clip_store.read(clip["filename"])
+    return isinstance(side, dict) and side.get("requested_at") == clip.get("requested_at")
+
+
+async def _await_exit(proc: asyncio.subprocess.Process, clip_store: ClipStore, clip: dict,
                       poll_sec: float, onroad: Callable[[], bool]) -> int | str:
     """The encoder's exit code, or why it must be stopped now: "onroad" or "deleted".
 
@@ -551,7 +615,7 @@ async def _await_exit(proc: asyncio.subprocess.Process, clip_store: ClipStore, f
             pass
         if onroad():
             return "onroad"
-        if not clip_store.sidecar_path(filename).exists():
+        if not _is_current(clip_store, clip):
             return "deleted"
 
 
@@ -582,12 +646,12 @@ def _stderr_tail(path: Path) -> str:
 
 
 def _mark_error(clip_store: ClipStore, clip: dict, message: str) -> bool:
-    """Record the failure; False (nothing written) if the clip was deleted meanwhile.
+    """Record the failure; False (nothing written) if the clip was deleted or replaced meanwhile.
 
     The check matters after an await, e.g. a failed spawn: a DELETE that
     landed during it must not be undone by writing the sidecar back.
     """
-    if not clip_store.sidecar_path(clip["filename"]).exists():
+    if not _is_current(clip_store, clip):
         return False
     clip_store.write({**clip, "status": STATUS_ERROR, "error": message})
     return True
@@ -630,7 +694,8 @@ async def encode_one(clip_store: ClipStore, clip: dict, encoder: str, poll_sec: 
 
     Returns "ready"; "error" (encoder failed: sidecar says why); "requeued"
     (car went onroad: encoder killed, clip back in the queue); or "deleted"
-    (sidecar removed mid-encode: encoder killed, nothing left behind). Every
+    (sidecar removed or replaced by a new request mid-encode: encoder killed,
+    nothing of this encode left behind). Every
     path removes the encoder's lock and stderr file, and every path but
     "ready" removes the temp output. Cancellation (server shutdown) kills the
     encoder too, so it never outlives the worker task; the sidecar stays
@@ -665,7 +730,7 @@ async def encode_one(clip_store: ClipStore, clip: dict, encoder: str, poll_sec: 
     try:
         if encoder == "ffmpeg":
             await _send_concat_list(proc, clip["inputs"])
-        code = await _await_exit(proc, clip_store, name, poll_sec, onroad)
+        code = await _await_exit(proc, clip_store, clip, poll_sec, onroad)
     finally:
         # Nested so a second cancellation landing in _kill's wait (the kill
         # itself is already sent) cannot skip the cleanup.
@@ -681,7 +746,7 @@ async def encode_one(clip_store: ClipStore, clip: dict, encoder: str, poll_sec: 
 
     # Nothing awaits from here on, so a DELETE handler cannot land between
     # this check and the sidecar writes below and have its deletion undone.
-    if code == "deleted" or not clip_store.sidecar_path(name).exists():
+    if code == "deleted" or not _is_current(clip_store, clip):
         temp.unlink(missing_ok=True)
         return "deleted"
     if code == "onroad":
@@ -755,7 +820,9 @@ async def clip_worker_tick(app) -> str:
     clip_store = app["clip_store"]
     requeue_stranded(clip_store)
     if _user_render_busy():
-        return "busy"  # a user HUD render is running; two CPU-heavy jobs never overlap
+        # A user HUD prerender is running. Only those are seen here: a
+        # screenshot_worker render can still overlap an encode.
+        return "busy"
     queue = clip_store.queued()
     if not queue:
         return "idle"

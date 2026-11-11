@@ -1,41 +1,41 @@
-"""Tests for handlers/signals.py — pure functions _parse_segments and _resolve_log_pairs."""
+"""Tests for the segment-spec parser (route_helpers) and handlers/signals.py _resolve_log_pairs."""
 
 import sys
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from handlers.signals import _parse_segments, _resolve_log_pairs
+from handlers.signals import _resolve_log_pairs
+from route_helpers import _parse_segments
 
 
 # ─── _parse_segments ─────────────────────────────────────────────────
 
 class TestParseSegments:
     def test_single_number(self):
-        assert _parse_segments("3") == [3]
+        assert _parse_segments("3", 99) == [3]
 
     def test_range(self):
-        assert _parse_segments("0-5") == [0, 1, 2, 3, 4, 5]
+        assert _parse_segments("0-5", 99) == [0, 1, 2, 3, 4, 5]
 
     def test_comma_list(self):
-        assert _parse_segments("0,1,3") == [0, 1, 3]
+        assert _parse_segments("0,1,3", 99) == [0, 1, 3]
 
     def test_mixed_range_and_single(self):
-        assert _parse_segments("0-2,5,8-9") == [0, 1, 2, 5, 8, 9]
+        assert _parse_segments("0-2,5,8-9", 99) == [0, 1, 2, 5, 8, 9]
 
     def test_sorted_output(self):
-        assert _parse_segments("5,1,3") == [1, 3, 5]
+        assert _parse_segments("5,1,3", 99) == [1, 3, 5]
 
     def test_whitespace_handling(self):
-        assert _parse_segments(" 1 , 3 , 5 ") == [1, 3, 5]
+        assert _parse_segments(" 1 , 3 , 5 ", 99) == [1, 3, 5]
 
     def test_single_range(self):
-        assert _parse_segments("2-2") == [2]
+        assert _parse_segments("2-2", 99) == [2]
 
     def test_zero(self):
-        assert _parse_segments("0") == [0]
+        assert _parse_segments("0", 99) == [0]
 
 
 # ─── _resolve_log_pairs ─────────────────────────────────────────────

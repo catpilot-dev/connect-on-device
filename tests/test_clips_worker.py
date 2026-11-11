@@ -1,7 +1,8 @@
-import asyncio, os, sys, pytest
+import asyncio, sys, pytest
 from pathlib import Path
 import clips
 from clips import ClipStore, probe_encoder, encoder_command, encode_one, recover_on_startup
+from storage_management import thresholds_for_total
 
 FAKE = str(Path(__file__).parent / "fake_encoderd.py")
 
@@ -152,6 +153,8 @@ def quiet(monkeypatch):
     monkeypatch.setattr(clips, "is_onroad", lambda: False)
     monkeypatch.setattr(clips, "_user_render_busy", lambda: False)
     monkeypatch.setattr(clips, "_free_bytes", lambda store: 100 * 1024**3)
+    monkeypatch.setattr(clips, "cleanup_thresholds",          # a 64 GiB disk, not the host's
+                        lambda store: thresholds_for_total(64 * 1024**3))
 
 @pytest.mark.asyncio
 async def test_tick_states_without_work(cs, quiet, monkeypatch):

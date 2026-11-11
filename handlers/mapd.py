@@ -3,20 +3,15 @@ import json
 import logging
 import os
 import re
-import subprocess
 import threading
 from pathlib import Path
 
 from aiohttp import web
 
-from handler_helpers import error_response, parse_json, read_param
+from handler_helpers import error_response, parse_json, read_plugin_param
 import tile_manager
 
 logger = logging.getLogger("connect")
-
-# ─── OSM tile management ──────────────────────────────────────────────
-
-_tile_download_thread = None
 
 # ─── Mapd binary update ──────────────────────────────────────────────
 
@@ -24,6 +19,29 @@ from config import OPENPILOT_DIR, PYTHON_BIN, PLUGINS_RUNTIME_DIR
 
 MAPD_MANAGER = Path(PLUGINS_RUNTIME_DIR) / "mapd" / "mapd_manager.py"
 _MAPD_ENV = {**os.environ, "PYTHONPATH": OPENPILOT_DIR, "PWD": OPENPILOT_DIR}
+CHECK_TIMEOUT = 30
+UPDATE_TIMEOUT = 120
+
+
+async def _run_mapd_manager(command: str, timeout: float) -> tuple[int, bytes, bytes]:
+    """Run mapd_manager.py <command>; kill and reap it if it outlives timeout."""
+    proc = await asyncio.create_subprocess_exec(
+        PYTHON_BIN, str(MAPD_MANAGER), command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=str(OPENPILOT_DIR),
+        env=_MAPD_ENV,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise
+    return proc.returncode, stdout, stderr
 
 
 async def handle_tile_list(request: web.Request) -> web.Response:
@@ -36,30 +54,30 @@ async def handle_tile_list(request: web.Request) -> web.Response:
 
 async def handle_tile_download(request: web.Request) -> web.Response:
     """POST /v1/mapd/tiles/download — start downloading tiles in background."""
-    global _tile_download_thread
-
-    progress = tile_manager.get_progress()
-    if progress["active"]:
+    # Claim before the first await so two quick POSTs cannot both start.
+    if not tile_manager.claim_download(0):
         return error_response("Download already in progress", 409)
 
-    body = await parse_json(request)
+    try:
+        body = await parse_json(request)
 
-    tiles = body.get("tiles", [])
-    if not tiles:
-        raise web.HTTPBadRequest(text=json.dumps({"error": "No tiles specified"}))
+        tiles = body.get("tiles", [])
+        if not tiles:
+            raise web.HTTPBadRequest(text=json.dumps({"error": "No tiles specified"}))
 
-    # Validate tile coordinates
-    for t in tiles:
-        if "lat" not in t or "lon" not in t:
-            raise web.HTTPBadRequest(text=json.dumps({"error": "Each tile must have lat and lon"}))
+        # Validate tile coordinates
+        for t in tiles:
+            if "lat" not in t or "lon" not in t:
+                raise web.HTTPBadRequest(text=json.dumps({"error": "Each tile must have lat and lon"}))
 
-    import threading
-    _tile_download_thread = threading.Thread(
-        target=tile_manager.download_tiles,
-        args=(tiles,),
-        daemon=True,
-    )
-    _tile_download_thread.start()
+        threading.Thread(
+            target=tile_manager.download_tiles,
+            args=(tiles,),
+            daemon=True,
+        ).start()
+    except BaseException:
+        tile_manager.release_download()
+        raise
 
     return web.json_response({"status": "started", "total": len(tiles)})
 
@@ -94,21 +112,10 @@ async def handle_tile_delete(request: web.Request) -> web.Response:
 async def handle_mapd_check_update(request: web.Request) -> web.Response:
     """POST /v1/mapd/check-update — check for mapd binary updates via mapd_manager.py."""
     try:
-        proc = await asyncio.wait_for(
-            asyncio.create_subprocess_exec(
-                PYTHON_BIN, str(MAPD_MANAGER), "check",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(OPENPILOT_DIR),
-                env=_MAPD_ENV,
-            ),
-            timeout=30,
-        )
-        stdout, stderr = await proc.communicate()
+        _, stdout, stderr = await _run_mapd_manager("check", CHECK_TIMEOUT)
         output = stdout.decode().strip()
 
         # Extract optional date suffix like " (2026-01-31)"
-        import re
         date_match = re.search(r"\((\d{4}-\d{2}-\d{2})\)", output)
         release_date = date_match.group(1) if date_match else None
         # Strip the date suffix for version parsing
@@ -133,7 +140,7 @@ async def handle_mapd_check_update(request: web.Request) -> web.Response:
                 status=500,
             )
     except asyncio.TimeoutError:
-        return error_response("Check timed out", 504)
+        return error_response(f"Check timed out ({CHECK_TIMEOUT}s)", 504)
     except Exception as e:
         return error_response(str(e), 500)
 
@@ -141,22 +148,12 @@ async def handle_mapd_check_update(request: web.Request) -> web.Response:
 async def handle_mapd_update(request: web.Request) -> web.Response:
     """POST /v1/mapd/update — download and install mapd binary update."""
     try:
-        proc = await asyncio.wait_for(
-            asyncio.create_subprocess_exec(
-                PYTHON_BIN, str(MAPD_MANAGER), "update",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(OPENPILOT_DIR),
-                env=_MAPD_ENV,
-            ),
-            timeout=120,
-        )
-        stdout, stderr = await proc.communicate()
+        returncode, stdout, stderr = await _run_mapd_manager("update", UPDATE_TIMEOUT)
         output = stdout.decode().strip()
 
-        if proc.returncode == 0:
-            # Read updated version from param
-            version = read_param("MapdVersion") or None
+        if returncode == 0:
+            # mapd_manager writes MapdVersion to the plugin's data dir
+            version = read_plugin_param("mapd", "MapdVersion") or None
             return web.json_response({"status": "ok", "version": version})
         else:
             return web.json_response(
@@ -164,6 +161,6 @@ async def handle_mapd_update(request: web.Request) -> web.Response:
                 status=500,
             )
     except asyncio.TimeoutError:
-        return error_response("Update timed out (120s)", 504)
+        return error_response(f"Update timed out ({UPDATE_TIMEOUT}s)", 504)
     except Exception as e:
         return error_response(str(e), 500)

@@ -1,12 +1,10 @@
 """Tests for update management — release-based COD + git-based plugins."""
 
 import asyncio
-import json
-import os
 import sys
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch, mock_open
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -25,8 +23,6 @@ from handlers.updates import (
     _parse_version,
     _pick_channel_release,
     _read_local_version,
-    handle_updates_apply,
-    handle_updates_check,
 )
 
 
@@ -181,8 +177,8 @@ class TestCheckCodRelease:
         assert result['available'] is False
 
     @pytest.mark.asyncio
-    async def test_fallback_to_tarball_url(self):
-        """No assets → uses tarball_url from release."""
+    async def test_no_asset_never_falls_back_to_tarball_url(self):
+        """No assets → no update offered; the source tarball is not the release layout."""
         release = {**GITHUB_RELEASE_RESPONSE, 'tag_name': 'v1.0.0-2026.01.15', 'assets': []}
         mock_resp = AsyncMock()
         mock_resp.status = 200
@@ -202,7 +198,8 @@ class TestCheckCodRelease:
              patch("aiohttp.ClientSession", return_value=mock_session_ctx):
             result = await _check_cod_release()
 
-        assert result['download_url'] == release['tarball_url']
+        assert result['available'] is False
+        assert result.get('download_url') != release['tarball_url']
 
 
 # ─── Channel selection (RELEASE_PROCESS.md) ──────────────────────────
@@ -226,7 +223,6 @@ class TestChannelSelection:
         assert picked['tag_name'] == 'v0.11.1-2026.08.08'
 
     def test_newest_rolling_release_on_channel_wins(self):
-        # GitHub lists newest first — first channel match is the newest
         releases = [
             _rel('v0.11.1-2026.09.01'),
             _rel('v0.11.1-2026.08.08'),
@@ -246,6 +242,75 @@ class TestChannelSelection:
             _rel('v0.11.1-2026.08.08'),
         ]
         assert _pick_channel_release(releases, '0.11.1')['tag_name'] == 'v0.11.1-2026.08.08'
+
+    def test_highest_version_wins_not_list_order(self):
+        """A reordered list (edited release bumped to the top) must not win."""
+        releases = [
+            _rel('v0.11.1-2026.08.08'),
+            _rel('v0.11.1'),
+            _rel('v0.11.1-2026.09.01'),
+            _rel('v0.11.1-2026.08.20'),
+        ]
+        assert _pick_channel_release(releases, '0.11.1')['tag_name'] == 'v0.11.1-2026.09.01'
+
+    def test_bootstrap_sorts_below_every_rolling_release(self):
+        releases = [_rel('v0.11.1'), _rel('v0.11.1-2026.01.01')]
+        assert _pick_channel_release(releases, '0.11.1')['tag_name'] == 'v0.11.1-2026.01.01'
+
+    def test_unparseable_channel_tags_are_ignored(self):
+        releases = [_rel('v0.11.1-nightly'), _rel('v0.11.1-2026.08.08'), _rel('v0.11.1-2026.9.1')]
+        assert _pick_channel_release(releases, '0.11.1')['tag_name'] == 'v0.11.1-2026.08.08'
+        assert _pick_channel_release([_rel('v0.11.1-nightly')], '0.11.1') is None
+
+
+class TestUpdateIsOnlyOfferedWhenNewer:
+    """`available` means the channel pick is strictly newer than VERSION."""
+
+    async def _check(self, local, tags):
+        releases = [{**GITHUB_RELEASE_RESPONSE, 'tag_name': t} for t in tags]
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.json = AsyncMock(return_value=releases)
+        mock_session = AsyncMock()
+        mock_session.get = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(return_value=mock_resp),
+            __aexit__=AsyncMock(return_value=False),
+        ))
+        mock_session_ctx = AsyncMock(
+            __aenter__=AsyncMock(return_value=mock_session),
+            __aexit__=AsyncMock(return_value=False),
+        )
+        with patch("handlers.updates._read_local_version", return_value=local), \
+             patch("aiohttp.ClientSession", return_value=mock_session_ctx):
+            return await _check_cod_release()
+
+    @pytest.mark.asyncio
+    async def test_pulled_release_leaves_an_older_pick(self):
+        """Installed 09.01 was pulled; 08.08 is now the newest listed — not an update."""
+        result = await self._check('0.11.1-2026.09.01', ['v0.11.1-2026.08.08', 'v0.11.1'])
+        assert result['available'] is False
+
+    @pytest.mark.asyncio
+    async def test_bootstrap_is_not_offered_over_rolling(self):
+        result = await self._check('0.11.1-2026.08.08', ['v0.11.1'])
+        assert result['available'] is False
+
+    @pytest.mark.asyncio
+    async def test_newer_rolling_release_is_offered(self):
+        result = await self._check('0.11.1-2026.08.08', ['v0.11.1-2026.08.08', 'v0.11.1-2026.09.01'])
+        assert result['available'] is True
+        assert result['latest'] == '0.11.1-2026.09.01'
+        assert result['tag'] == 'v0.11.1-2026.09.01'
+
+    @pytest.mark.asyncio
+    async def test_unparseable_local_version_offers_any_different_pick(self):
+        """Dev/odd installs keep the old rule: offered when the pick differs
+        (a pick always parses, so it always differs from an unparseable VERSION)."""
+        result = await self._check('0.11.1-dev', ['v0.11.1'])
+        assert result['available'] is True
+        assert result['latest'] == '0.11.1'
+        result = await self._check('0.11.1-2026.08.08-local', ['v0.11.1-2026.08.08'])
+        assert result['available'] is True
 
 
 # ─── Plugins: git helpers ────────────────────────────────────────────

@@ -10,8 +10,9 @@ newest route is ever scanned — captures belong to the current drive; there is
 no retroactive backfill of older routes.
 
 Safety: the worker runs only while the device is offroad, re-checks IsOnroad
-before every job, and yields to user-triggered HUD prerenders. It never runs
-while the car is driving.
+before every job and every RENDER_POLL_SEC during one (a render in flight is
+killed and its tap left pending), and yields to user-triggered HUD
+prerenders. It never runs while the car is driving.
 
 Output PNGs are named capture_YYYYMMDD_HHMMSS.png from the tap's exact epoch,
 converted mono→wall against the log's own GPS fixes. That epoch is recorded
@@ -26,8 +27,8 @@ State lives in route metadata under "hud_capture_state":
      "bookmarks": {"<offset_ms>":
          {"status": "pending|done|failed|no_gps_time", "attempts": n}}}
 
-Routes are skipped until enrich_new_routes() has run on them (first route-list
-view): start_lng sets the filename's timezone, and create_time orders routes
+Routes are skipped until they have been quick-enriched (the route list scans
+each new route): start_lng sets the filename's timezone, and create_time orders routes
 so "the latest drive" means what it says.
 """
 import asyncio
@@ -35,12 +36,13 @@ import logging
 import os
 import sys
 import time
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from config import COD_HUD_CACHE_DIR, PYTHON_BIN
 from handlers.middleware import is_onroad
-from handlers.screenshots import SCREENSHOTS_DIR, _parse_capture_epoch
+from handlers.screenshots import SCREENSHOTS_DIR, _parse_capture_epoch, _state_epoch_map
 from log_parser import _extract_bookmark_epochs, _gps_anchor
 from route_store import RouteStore
 
@@ -52,6 +54,7 @@ CYCLE_SEC = 300          # scan interval
 SCAN_BUDGET = 40         # qlog parses per cycle — safety cap for very long routes
 MAX_ATTEMPTS = 3         # renders per bookmark before giving up
 RENDER_TIMEOUT = 300     # seconds per single-frame render
+RENDER_POLL_SEC = 1.0    # how often a running render re-checks IsOnroad
 MATCH_TOLERANCE = 2.0    # same window handle_screenshot_by_time uses
 MIN_REAL_EPOCH = 1_500_000_000  # create_time below this is a counter, not a clock
 
@@ -93,14 +96,17 @@ def _work_signature(store) -> tuple | None:
 
 
 def _user_render_busy() -> bool:
-    """True while a user-triggered HUD prerender subprocess is running."""
-    from handlers.hud import _hud_prerender_tasks
-    return any(t.get("proc") and t["proc"].returncode is None
-               for t in _hud_prerender_tasks.values())
+    """True while a user-triggered HUD prerender is starting or running."""
+    from handlers.hud import render_busy
+    return render_busy()
 
 
 def _existing_captures() -> list[tuple[float, str]]:
-    """(epoch, filename) for every capture already on disk."""
+    """(epoch parsed from the name as device-local time, filename) per capture on disk.
+
+    The parsed epoch is right only for plugin-saved captures; worker-named
+    ones are in the drive's timezone, so callers prefer the recorded epoch.
+    """
     out = []
     if os.path.isdir(SCREENSHOTS_DIR):
         for name in os.listdir(SCREENSHOTS_DIR):
@@ -154,7 +160,8 @@ def _collect_pending(store) -> tuple[list[dict], bool]:
     jobs = []
     changed = False
     scan_budget = SCAN_BUDGET
-    captures = _existing_captures()
+    recorded = _state_epoch_map(store)
+    captures = [(recorded.get(name, epoch), name) for epoch, name in _existing_captures()]
 
     routes = sorted(store._routes.values(),
                     key=lambda r: r.get("create_time", 0), reverse=True)
@@ -193,10 +200,11 @@ def _collect_pending(store) -> tuple[list[dict], bool]:
             # and continuous across segments, so a single fix dates every tap
             # exactly — including taps in a segment that never got a fix, and
             # taps before the drive's first fix. The first fix normally lands
-            # in segment 0; three segments is a generous cap.
+            # in segment 0, but the search must not stop early: a tap left
+            # without an epoch below is marked no_gps_time for good.
             anchor = None
             if any(s.get("number") not in scanned for s in segs):
-                for seg in segs[:3]:
+                for seg in segs:
                     qlog = RouteStore._find_qlog(seg["path"])
                     if qlog:
                         anchor = _gps_anchor(qlog)
@@ -268,8 +276,20 @@ def _collect_pending(store) -> tuple[list[dict], bool]:
     return jobs, changed
 
 
-async def _render_one(store, job: dict) -> tuple[bool, str | None]:
-    """Render one HUD frame to a capture PNG. Returns (ok, error)."""
+async def _kill(proc, comm) -> None:
+    """SIGKILL the render if it is still running, and reap it (comm drains its stderr)."""
+    if proc.returncode is None:
+        with suppress(ProcessLookupError):
+            proc.kill()
+    await asyncio.wait({comm})
+
+
+async def _render_one(store, job: dict) -> tuple[bool, str | None] | None:
+    """Render one HUD frame to a capture PNG. Returns (ok, error).
+
+    Returns None if the car went onroad mid-render: the render is killed and
+    the tap stays pending without counting as a failed attempt.
+    """
     os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
     output = os.path.join(SCREENSHOTS_DIR, job["filename"])
 
@@ -293,15 +313,24 @@ async def _render_one(store, job: dict) -> tuple[bool, str | None]:
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
+    # communicate() keeps draining stderr while the slices below check the car.
+    comm = asyncio.ensure_future(proc.communicate())
+    deadline = time.monotonic() + RENDER_TIMEOUT
     try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=RENDER_TIMEOUT)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        return False, "render timeout"
+        while True:
+            done, _ = await asyncio.wait({comm}, timeout=RENDER_POLL_SEC)
+            if done:
+                break
+            if is_onroad():
+                await _kill(proc, comm)
+                return None
+            if time.monotonic() >= deadline:
+                await _kill(proc, comm)
+                return False, "render timeout"
     except asyncio.CancelledError:
-        proc.kill()
+        await _kill(proc, comm)
         raise
+    _, stderr = comm.result()
 
     if os.path.isfile(output) and os.path.getsize(output) > 1000:
         return True, None
@@ -349,7 +378,10 @@ async def screenshot_worker(app):
                 # Never render while driving, and let user renders win.
                 if is_onroad() or _user_render_busy():
                     break
-                ok, err = await _render_one(store, job)
+                result = await _render_one(store, job)
+                if result is None:
+                    break  # onroad mid-render; the tap stays pending
+                ok, err = result
                 _record_result(store, job, ok, err)
                 changed = True
             if changed:

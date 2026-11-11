@@ -13,15 +13,20 @@ logger = logging.getLogger("connect.log_parser")
 
 
 def _iter_log(log_path: str):
-    """Iterate over qlog/rlog messages using cereal directly (avoids LogReader path validation)."""
+    """Iterate every event in a qlog/rlog (no head limit), using cereal
+    directly (avoids LogReader path validation).
+
+    _iter_log_head reads a bounded prefix, which is enough for initData/GPS but
+    not for per-frame data spanning a whole segment.
+    """
     from openpilot.cereal import log as capnp_log
     import zstandard as zstd
 
-    if log_path.endswith(".zst"):
-        with open(log_path, "rb") as f:
+    with open(log_path, "rb") as f:
+        if log_path.endswith(".zst"):
             data = zstd.ZstdDecompressor().stream_reader(f).read()
-    else:
-        data = open(log_path, "rb").read()
+        else:
+            data = f.read()
 
     return capnp_log.Event.read_multiple_bytes(data)
 
@@ -85,7 +90,6 @@ def _parse_log_metadata(log_path: str) -> dict:
                 wtn = getattr(init, "wallTimeNanos", 0)
                 if wtn:
                     meta["wall_time_nanos"] = wtn
-                    meta["create_time"] = wtn / 1e9
                 has_init = True
             elif w == "carParams" and not has_car:
                 try:
@@ -118,7 +122,7 @@ def _parse_log_metadata(log_path: str) -> dict:
         logger.debug("rlog parse error: %s", e)
 
     # gps_time is stored separately — route naming uses GPS time exclusively.
-    # wallTimeNanos/create_time kept as-is for reference only.
+    # wallTimeNanos kept as-is for reference only.
 
     if seg_dist > 0:
         meta["segment_distance_m"] = seg_dist
@@ -156,38 +160,6 @@ def _find_first_gps_time(log_path: str) -> float | None:
     except Exception:
         pass
     return None
-
-
-def _find_last_gps(log_path: str) -> tuple | None:
-    """Scan full rlog and return last fixed GPS (lat, lng) or None."""
-    last = None
-    try:
-        for ev in _iter_log(log_path):
-            if ev.which() == "gpsLocationExternal":
-                gps = ev.gpsLocationExternal
-                if gps.flags & 1 and gps.latitude != 0 and gps.longitude != 0:
-                    last = (gps.latitude, gps.longitude)
-    except Exception:
-        pass
-    return last
-
-
-def _segment_gps_distance(log_path: str) -> float:
-    """Calculate GPS distance in meters for a single segment's rlog."""
-    last_lat = last_lng = None
-    dist = 0.0
-    try:
-        for ev in _iter_log(log_path):
-            if ev.which() == "gpsLocationExternal":
-                gps = ev.gpsLocationExternal
-                if gps.flags & 1:
-                    lat, lng = gps.latitude, gps.longitude
-                    if last_lat is not None:
-                        dist += _haversine_dist(last_lat, last_lng, lat, lng)
-                    last_lat, last_lng = lat, lng
-    except Exception:
-        pass
-    return dist
 
 
 def _generate_coords_json(log_path: str, segment_num: int) -> list:
@@ -229,33 +201,6 @@ def _generate_coords_json(log_path: str, segment_num: int) -> list:
         logger.debug("coords generation error for %s: %s", log_path, e)
 
     return coords
-
-
-def _extract_bookmarks(log_path: str, segment_num: int) -> list:
-    """Extract userBookmark timestamps from an rlog file.
-
-    Returns sorted list of route_offset_millis integers for each bookmark
-    found in the segment.
-    """
-    bookmarks = []
-    base_mono = None
-
-    try:
-        for ev in _iter_log(log_path):
-            if base_mono is None and ev.which() != "initData":
-                base_mono = ev.logMonoTime
-
-            if ev.which() == "userBookmark":
-                if base_mono is not None:
-                    offset_ms = (ev.logMonoTime - base_mono) / 1e6
-                else:
-                    offset_ms = 0
-                route_offset_ms = segment_num * 60000 + offset_ms
-                bookmarks.append(round(route_offset_ms))
-    except Exception as e:
-        logger.debug("bookmark extraction error for %s: %s", log_path, e)
-
-    return sorted(bookmarks)
 
 
 def _gps_anchor(log_path: str) -> tuple | None:
@@ -597,6 +542,42 @@ def extract_all_signals(seg_log_pairs: list, max_samples: int = 3000) -> dict:
     return {"catalog": catalog, "data": all_data}
 
 
+def dashboard_commands(cc) -> tuple[float, float]:
+    """(steer, accel) commands from a carControl message.
+
+    The lateral command is `actuators.torque`; logs from before that rename
+    carry it as `steer`.
+    """
+    act = cc.actuators
+    return float(getattr(act, "torque", getattr(act, "steer", 0))), float(act.accel)
+
+
+def dashboard_voltage(ps) -> float:
+    """peripheralState.voltage is millivolts; the dashboard shows volts."""
+    return float(ps.voltage) / 1000.0
+
+
+def dashboard_sample(t, cs, steer_cmd, accel_cmd, sd_state, sd_enabled, voltage) -> dict:
+    """One dashboard sample. Live (/ws/dashboard) and replay share this shape."""
+    cruise = cs.cruiseState
+    return {
+        "t": round(t, 3),
+        "coolantTemp": round(float(getattr(cs, "coolantTemp", 0)), 1),
+        "oilTemp": round(float(getattr(cs, "oilTemp", 0)), 1),
+        "vEgo": round(float(cs.vEgo), 3),
+        "steeringAngleDeg": round(float(cs.steeringAngleDeg), 2),
+        "gasPressed": bool(cs.gasPressed),
+        "brakePressed": bool(cs.brakePressed),
+        "cruiseSpeed": round(float(cruise.speed), 2),
+        "cruiseEnabled": bool(cruise.enabled),
+        "steerCmd": round(steer_cmd, 4),
+        "accelCmd": round(accel_cmd, 4),
+        "sdState": sd_state,
+        "sdEnabled": sd_enabled,
+        "voltage": round(voltage, 2),
+    }
+
+
 def extract_dashboard_telemetry(seg_log_pairs: list) -> list:
     """Extract dashboard telemetry from rlog/qlog files at ~5Hz.
 
@@ -638,10 +619,7 @@ def extract_dashboard_telemetry(seg_log_pairs: list) -> list:
                 w = ev.which()
 
                 if w == "carControl":
-                    cc = ev.carControl
-                    act = cc.actuators
-                    steer_cmd = float(getattr(act, "torque", getattr(act, "steer", 0)))
-                    accel_cmd = float(act.accel)
+                    steer_cmd, accel_cmd = dashboard_commands(ev.carControl)
                     seen.add("cc")
 
                 elif w == "selfdriveState":
@@ -651,8 +629,7 @@ def extract_dashboard_telemetry(seg_log_pairs: list) -> list:
                     seen.add("sd")
 
                 elif w == "peripheralState":
-                    ps = ev.peripheralState
-                    voltage = float(ps.voltage) / 1000.0  # millivolts → volts
+                    voltage = dashboard_voltage(ev.peripheralState)
                     seen.add("ps")
 
                 elif w == "carState":
@@ -665,50 +642,14 @@ def extract_dashboard_telemetry(seg_log_pairs: list) -> list:
                     if len(seen) < 3:
                         continue
 
-                    cs = ev.carState
                     t = seg_num * 60.0 + (ev.logMonoTime - base_mono) / 1e9
-                    cruise = cs.cruiseState
-
-                    samples.append({
-                        "t": round(t, 3),
-                        "coolantTemp": round(float(getattr(cs, "coolantTemp", 0)), 1),
-                        "oilTemp": round(float(getattr(cs, "oilTemp", 0)), 1),
-                        "vEgo": round(float(cs.vEgo), 3),
-                        "steeringAngleDeg": round(float(cs.steeringAngleDeg), 2),
-                        "gasPressed": bool(cs.gasPressed),
-                        "brakePressed": bool(cs.brakePressed),
-                        "cruiseSpeed": round(float(cruise.speed), 2),
-                        "cruiseEnabled": bool(cruise.enabled),
-                        "steerCmd": round(steer_cmd, 4),
-                        "accelCmd": round(accel_cmd, 4),
-                        "sdState": sd_state,
-                        "sdEnabled": sd_enabled,
-                        "voltage": round(voltage, 2),
-                    })
+                    samples.append(dashboard_sample(
+                        t, ev.carState, steer_cmd, accel_cmd, sd_state, sd_enabled, voltage))
         except Exception as e:
             logger.warning("Dashboard telemetry extraction error for %s: %s", log_path, e)
 
     logger.info("Extracted %d dashboard telemetry samples from %d segments", len(samples), len(seg_log_pairs))
     return samples
-
-
-def _iter_log_full(log_path: str):
-    """Iterate every event in a log file (no head limit).
-
-    _iter_log_head reads a bounded prefix, which is enough for initData/GPS but
-    not for per-frame data spanning a whole segment.
-    """
-    from openpilot.cereal import log as capnp_log
-    import zstandard as zstd
-
-    if log_path.endswith(".zst"):
-        with open(log_path, "rb") as f:
-            data = zstd.ZstdDecompressor().stream_reader(f).read()
-    else:
-        with open(log_path, "rb") as f:
-            data = f.read()
-
-    return capnp_log.Event.read_multiple_bytes(data)
 
 
 def extract_frame_times(rlog_path: str) -> list[float] | None:
@@ -734,7 +675,7 @@ def extract_frame_times(rlog_path: str) -> list[float] | None:
     clocks_fallback = None
 
     try:
-        for ev in _iter_log_full(rlog_path):
+        for ev in _iter_log(rlog_path):
             w = ev.which()
             if w == "narrowRoadCameraState":
                 cs = ev.narrowRoadCameraState
