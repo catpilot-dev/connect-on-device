@@ -1,4 +1,4 @@
-"""Regression tests for tile_manager.py and handlers/mapd.py defects."""
+"""Regression tests for tile_manager.py and handlers/tiles.py defects."""
 
 import asyncio
 import io
@@ -6,14 +6,13 @@ import os
 import sys
 import tarfile
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import tile_manager
-from handlers import mapd as mapd_module
 
 
 def _reset_state(**kw):
@@ -206,10 +205,10 @@ class TestTileDownloadSingleFlight:
         started.append(self.args)
 
     body = {"tiles": [{"lat": 46, "lon": 120}]}
-    with patch("handlers.mapd.threading.Thread", FakeThread):
+    with patch("handlers.tiles.threading.Thread", FakeThread):
       r1, r2 = await asyncio.gather(
-        c.post("/v1/mapd/tiles/download", json=body),
-        c.post("/v1/mapd/tiles/download", json=body),
+        c.post("/v1/osm/tiles/download", json=body),
+        c.post("/v1/osm/tiles/download", json=body),
       )
 
     assert sorted([r1.status, r2.status]) == [200, 409]
@@ -227,8 +226,8 @@ class TestTileDownloadSingleFlight:
       def start(self):
         raise RuntimeError("can't start new thread")
 
-    with patch("handlers.mapd.threading.Thread", BrokenThread):
-      resp = await c.post("/v1/mapd/tiles/download", json={"tiles": [{"lat": 46, "lon": 120}]})
+    with patch("handlers.tiles.threading.Thread", BrokenThread):
+      resp = await c.post("/v1/osm/tiles/download", json={"tiles": [{"lat": 46, "lon": 120}]})
 
     assert resp.status >= 500
     assert tile_manager.get_progress()["active"] is False
@@ -236,9 +235,9 @@ class TestTileDownloadSingleFlight:
   @pytest.mark.asyncio
   async def test_claim_released_on_bad_request(self, client):
     c = await client
-    resp = await c.post("/v1/mapd/tiles/download", json={"tiles": []})
+    resp = await c.post("/v1/osm/tiles/download", json={"tiles": []})
     assert resp.status == 400
-    resp = await c.post("/v1/mapd/tiles/download", json={"tiles": [{"lat": 1}]})
+    resp = await c.post("/v1/osm/tiles/download", json={"tiles": [{"lat": 1}]})
     assert resp.status == 400
     assert tile_manager.get_progress()["active"] is False
 
@@ -246,81 +245,16 @@ class TestTileDownloadSingleFlight:
 # ─── Item 10: storage figure counts tiles only ──────────────────────
 
 class TestStorageCountsTilesOnly:
-  def test_mapd_binary_backups_and_tmp_are_excluded(self, osm):
+  def test_files_outside_offline_dir_are_excluded(self, osm):
     tile = osm / "offline" / "46" / "120"
     tile.mkdir(parents=True)
     (tile / "data.bin").write_bytes(b"\x00" * (1024 * 1024))
-    (osm / "mapd").write_bytes(b"\x00" * (20 * 1024 * 1024))
-    (osm / "mapd_backups").mkdir()
-    (osm / "mapd_backups" / "mapd_v2.0.2").write_bytes(b"\x00" * (20 * 1024 * 1024))
+    (osm / "stray_binary").write_bytes(b"\x00" * (20 * 1024 * 1024))
+    (osm / "backups").mkdir()
+    (osm / "backups" / "old_binary").write_bytes(b"\x00" * (20 * 1024 * 1024))
     (osm / "tmp").mkdir()
     (osm / "tmp" / "x.tar.gz").write_bytes(b"\x00" * (5 * 1024 * 1024))
 
     info = tile_manager.get_storage_info()
     assert info["total_mb"] == 1.0
     assert info["tile_count"] == 1
-
-
-# ─── Item 8: mapd update endpoints ──────────────────────────────────
-
-def _hanging_script(tmp_path):
-  pidfile = tmp_path / "child.pid"
-  script = tmp_path / "hang.py"
-  script.write_text(
-    "import os, sys, time\n"
-    f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
-    "time.sleep(60)\n"
-  )
-  return script, pidfile
-
-
-def _alive(pid):
-  try:
-    os.kill(pid, 0)
-  except ProcessLookupError:
-    return False
-  # A reaped child is gone; an unreaped zombie still answers kill(0).
-  try:
-    with open(f"/proc/{pid}/status") as f:
-      return not any(l.startswith("State:") and "Z" in l for l in f)
-  except FileNotFoundError:
-    return False
-
-
-class TestMapdEndpointTimeouts:
-  @pytest.mark.asyncio
-  @pytest.mark.parametrize("handler,const", [
-    ("handle_mapd_check_update", "CHECK_TIMEOUT"),
-    ("handle_mapd_update", "UPDATE_TIMEOUT"),
-  ])
-  async def test_hung_child_times_out_and_is_killed(self, tmp_path, handler, const):
-    script, pidfile = _hanging_script(tmp_path)
-    with patch.object(mapd_module, "MAPD_MANAGER", script), \
-         patch.object(mapd_module, "PYTHON_BIN", sys.executable), \
-         patch.object(mapd_module, "OPENPILOT_DIR", str(tmp_path)), \
-         patch.object(mapd_module, const, 1, create=True):
-      resp = await asyncio.wait_for(getattr(mapd_module, handler)(MagicMock()), timeout=10)
-
-    assert resp.status == 504
-    pid = int(pidfile.read_text())
-    assert not _alive(pid)
-
-
-class TestMapdUpdateVersion:
-  @pytest.mark.asyncio
-  async def test_version_read_from_plugin_data_dir(self, tmp_path, monkeypatch, isolate_params):
-    runtime = tmp_path / "plugins-runtime"
-    (runtime / "mapd" / "data").mkdir(parents=True)
-    (runtime / "mapd" / "data" / "MapdVersion").write_text("v2.4.0")
-    (isolate_params / "MapdVersion").write_text("v2.0.2")
-    monkeypatch.setattr("handler_helpers.PLUGINS_RUNTIME_DIR", str(runtime))
-
-    proc = MagicMock()
-    proc.communicate = AsyncMock(return_value=(b"Update complete", b""))
-    proc.returncode = 0
-    with patch("handlers.mapd.asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
-      resp = await mapd_module.handle_mapd_update(MagicMock())
-
-    import json
-    assert resp.status == 200
-    assert json.loads(resp.body)["version"] == "v2.4.0"

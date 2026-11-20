@@ -92,8 +92,6 @@ from handlers import (
     handle_tile_download,
     handle_tile_list,
     handle_tile_progress,
-    handle_mapd_check_update,
-    handle_mapd_update,
     handle_plugins_get,
     handle_plugin_toggle,
     handle_plugin_param,
@@ -294,16 +292,12 @@ def create_app(data_dir: str, static_dir: str) -> web.Application:
     app.router.add_post("/v1/models/check-updates", handle_models_check_updates)
     app.router.add_post("/v1/models/download", handle_models_download)
 
-    # OSM tile management (mapd offline data)
-    app.router.add_get("/v1/mapd/tiles", handle_tile_list)
-    app.router.add_post("/v1/mapd/tiles/download", handle_tile_download)
-    app.router.add_get("/v1/mapd/tiles/progress", handle_tile_progress)
-    app.router.add_post("/v1/mapd/tiles/cancel", handle_tile_cancel)
-    app.router.add_delete("/v1/mapd/tiles/{lat}/{lon}", handle_tile_delete)
-
-    # Mapd binary update
-    app.router.add_post("/v1/mapd/check-update", handle_mapd_check_update)
-    app.router.add_post("/v1/mapd/update", handle_mapd_update)
+    # OSM tile management (offline data read by speedlimitd)
+    app.router.add_get("/v1/osm/tiles", handle_tile_list)
+    app.router.add_post("/v1/osm/tiles/download", handle_tile_download)
+    app.router.add_get("/v1/osm/tiles/progress", handle_tile_progress)
+    app.router.add_post("/v1/osm/tiles/cancel", handle_tile_cancel)
+    app.router.add_delete("/v1/osm/tiles/{lat}/{lon}", handle_tile_delete)
 
     # Plugins — repo routes MUST come before {plugin_id} catch-all
     app.router.add_get("/v1/plugins/repo", handle_plugin_repo_get)

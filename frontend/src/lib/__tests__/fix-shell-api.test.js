@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   responseError, fetchHudData, hudVideoUrl, prerenderHud,
-  setToggle, deleteTile, mapdUpdate, applyUpdates, setSshKeys, createClip, installPluginRepo,
+  setToggle, deleteTile, applyUpdates, setSshKeys, createClip, installPluginRepo,
 } from '../api.js'
 
 function jsonResponse(status, body) {
@@ -56,11 +56,6 @@ describe('functions throw with the backend error text', () => {
   it('deleteTile 404 keeps status', async () => {
     mockFetch(jsonResponse(404, { error: 'Tile not found' }))
     await expect(deleteTile(38, 116)).rejects.toMatchObject({ message: 'Tile not found', status: 404 })
-  })
-
-  it('mapdUpdate error text', async () => {
-    mockFetch(jsonResponse(500, { error: 'download failed' }))
-    await expect(mapdUpdate()).rejects.toThrow('download failed')
   })
 
   it('applyUpdates non-2xx', async () => {

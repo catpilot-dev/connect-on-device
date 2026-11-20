@@ -38,8 +38,7 @@ _ONROAD_FORBIDDEN = re.compile(
     r"|clips/"                     # deleting a clip is a storage change, not a driving-time action
     r"|route/[^/]+/screenshot"     # HEVC -> mp4 mux, frame decode and log parse
     r"|route/[^/]+/scan"           # qlog parse of every segment
-    r"|mapd/update"                # replaces the running mapd binary
-    r"|mapd/tiles/(?!cancel$)"     # speedlimitd reads the tiles while driving; cancel stays open
+    r"|osm/tiles/(?!cancel$)"      # speedlimitd reads the tiles while driving; cancel stays open
     r")"
 )
 

@@ -74,14 +74,12 @@ from .params import (
     handle_params_set,
 )
 
-from .mapd import (
+from .tiles import (
     handle_tile_list,
     handle_tile_download,
     handle_tile_progress,
     handle_tile_cancel,
     handle_tile_delete,
-    handle_mapd_check_update,
-    handle_mapd_update,
 )
 
 from .models import (

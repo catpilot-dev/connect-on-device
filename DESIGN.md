@@ -46,7 +46,7 @@ connect-on-device/
 │   ├── updates.py          # Channel-aware COD + plugins update flow
 │   ├── software.py         # openpilot update lifecycle
 │   ├── models.py           # Driving model management
-│   ├── mapd.py             # mapd binary + tile endpoints
+│   ├── tiles.py            # OSM tile endpoints
 │   ├── params.py           # Device params & toggles
 │   └── ssh_keys.py         # SSH key management
 ├── frontend/               # Svelte 5 + Vite + Tailwind (source)
@@ -140,10 +140,10 @@ reclaimed by storage management; only the user deletes clips.
 ## Onroad safety guard
 
 `handlers/middleware.py` refuses (HTTP 409) requests that could affect a
-moving car — reboot/poweroff, software/model/plugin changes, mapd update and
-map-tile changes, HUD prerender, clips, screenshots — and reads
-that cost seconds of CPU or stream large files (log parsing, ffmpeg muxing,
-downloads), whenever openpilot reports the car onroad. Onroad means the
+moving car — reboot/poweroff, software/model/plugin changes, map-tile
+changes, HUD prerender, clips, screenshots — and reads that cost seconds of
+CPU or stream large files (log parsing, ffmpeg muxing, downloads), whenever
+openpilot reports the car onroad. Onroad means the
 `IsOffroad` param is present and not `1`; `IsOnroad` is only the fallback
 for bases that predate the single param. The guard matches the route's
 pattern, not the request path, so an encoded route name cannot slip past it.

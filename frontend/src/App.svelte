@@ -253,7 +253,7 @@
       {:else if page === 'settings'}
         <SettingsPage {isOnroad} />
       {:else if page === 'plugins'}
-        <PluginsPage {isOnroad} onOpenTiles={showTiles} />
+        <PluginsPage onOpenTiles={showTiles} />
       {:else if page === 'screenshots'}
         <ScreenshotsPage />
       {:else if page === 'clips'}

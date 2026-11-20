@@ -486,13 +486,13 @@ export async function downloadModel(type, modelId) {
 // ── OSM tile management ────────────────────────────────────
 
 export async function fetchTileList() {
-  const res = await fetch('/v1/mapd/tiles')
+  const res = await fetch('/v1/osm/tiles')
   if (!res.ok) throw await responseError(res, 'fetchTileList')
   return res.json()
 }
 
 export async function startTileDownload(tiles) {
-  const res = await fetch('/v1/mapd/tiles/download', {
+  const res = await fetch('/v1/osm/tiles/download', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tiles }),
@@ -502,19 +502,19 @@ export async function startTileDownload(tiles) {
 }
 
 export async function fetchTileProgress() {
-  const res = await fetch('/v1/mapd/tiles/progress')
+  const res = await fetch('/v1/osm/tiles/progress')
   if (!res.ok) throw await responseError(res, 'fetchTileProgress')
   return res.json()
 }
 
 export async function cancelTileDownload() {
-  const res = await fetch('/v1/mapd/tiles/cancel', { method: 'POST' })
+  const res = await fetch('/v1/osm/tiles/cancel', { method: 'POST' })
   if (!res.ok) throw await responseError(res, 'cancelTileDownload')
   return res.json()
 }
 
 export async function deleteTile(lat, lon) {
-  const res = await fetch(`/v1/mapd/tiles/${lat}/${lon}`, { method: 'DELETE' })
+  const res = await fetch(`/v1/osm/tiles/${lat}/${lon}`, { method: 'DELETE' })
   if (!res.ok) throw await responseError(res, 'deleteTile')
   return res.json()
 }
@@ -648,19 +648,5 @@ export async function fetchUpdates() {
 export async function applyUpdates() {
   const res = await fetch('/v1/updates/apply', { method: 'POST' })
   if (!res.ok) throw await responseError(res, 'applyUpdates')
-  return res.json()
-}
-
-// ── Mapd binary update ──────────────────────────────────
-
-export async function mapdCheckUpdate() {
-  const res = await fetch('/v1/mapd/check-update', { method: 'POST' })
-  if (!res.ok) throw await responseError(res, 'mapdCheckUpdate')
-  return res.json()
-}
-
-export async function mapdUpdate() {
-  const res = await fetch('/v1/mapd/update', { method: 'POST' })
-  if (!res.ok) throw await responseError(res, 'mapdUpdate')
   return res.json()
 }

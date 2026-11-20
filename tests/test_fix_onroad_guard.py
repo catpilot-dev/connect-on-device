@@ -96,9 +96,8 @@ async def test_encoded_slash_route_name_still_refused(stub_client, onroad, metho
 @pytest.mark.parametrize("method,path", [
     ("POST", f"/v1/route/{ROUTE}/screenshot"),
     ("POST", f"/v1/route/{ROUTE}/scan"),
-    ("POST", "/v1/mapd/update"),
-    ("POST", "/v1/mapd/tiles/download"),
-    ("DELETE", "/v1/mapd/tiles/31/121"),
+    ("POST", "/v1/osm/tiles/download"),
+    ("DELETE", "/v1/osm/tiles/31/121"),
     ("GET", f"/v1/dashboard/telemetry/{ROUTE}/0,1"),
 ])
 async def test_previously_unguarded_refused_onroad(stub_client, onroad, method, path):
@@ -109,12 +108,11 @@ async def test_previously_unguarded_refused_onroad(stub_client, onroad, method, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method,path", [
-    ("POST", "/v1/mapd/tiles/cancel"),
-    ("POST", "/v1/mapd/check-update"),
-    ("GET", "/v1/mapd/tiles"),
-    ("GET", "/v1/mapd/tiles/progress"),
+    ("POST", "/v1/osm/tiles/cancel"),
+    ("GET", "/v1/osm/tiles"),
+    ("GET", "/v1/osm/tiles/progress"),
 ])
-async def test_mapd_cancel_and_status_stay_open_onroad(stub_client, onroad, method, path):
+async def test_osm_tiles_cancel_and_status_stay_open_onroad(stub_client, onroad, method, path):
     c = await stub_client
     resp = await _send(c, method, path)
     assert resp.status == 200
@@ -288,13 +286,11 @@ ONROAD_TABLE = {
     ("POST", "/v1/models/swap"): BLOCK,
     ("POST", "/v1/models/check-updates"): ALLOW,
     ("POST", "/v1/models/download"): BLOCK,
-    ("GET", "/v1/mapd/tiles"): ALLOW,
-    ("POST", "/v1/mapd/tiles/download"): BLOCK,
-    ("GET", "/v1/mapd/tiles/progress"): ALLOW,
-    ("POST", "/v1/mapd/tiles/cancel"): ALLOW,
-    ("DELETE", "/v1/mapd/tiles/{lat}/{lon}"): BLOCK,
-    ("POST", "/v1/mapd/check-update"): ALLOW,
-    ("POST", "/v1/mapd/update"): BLOCK,
+    ("GET", "/v1/osm/tiles"): ALLOW,
+    ("POST", "/v1/osm/tiles/download"): BLOCK,
+    ("GET", "/v1/osm/tiles/progress"): ALLOW,
+    ("POST", "/v1/osm/tiles/cancel"): ALLOW,
+    ("DELETE", "/v1/osm/tiles/{lat}/{lon}"): BLOCK,
     ("GET", "/v1/plugins/repo"): ALLOW,
     ("POST", "/v1/plugins/repo"): BLOCK,
     ("POST", "/v1/plugins/repo/install"): BLOCK,

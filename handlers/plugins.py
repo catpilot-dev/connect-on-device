@@ -29,7 +29,7 @@ DEFAULT_PLUGIN_REPO_URL = 'https://github.com/catpilot-dev/plugins'
 # Display sort order for plugin list
 _SORT_ORDER = {
   'model_selector': -3, 'lane_keeping': -2, 'speedlimitd': -1,
-  'mapd': 0, 'bmw_e9x_e8x': 1, 'c3_compat': 2,
+  'bmw_e9x_e8x': 1, 'c3_compat': 2,
 }
 
 

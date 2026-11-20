@@ -1,4 +1,4 @@
-"""OSM tile download manager for mapd offline data.
+"""OSM offline tiles, as read by speedlimitd: download, extract, scan, delete.
 
 Handles downloading, extracting, scanning, and deleting 2x2 degree OSM tiles
 from map-data.pfeifer.dev. Tiles are stored at /data/media/0/osm/.
@@ -89,7 +89,7 @@ def get_downloaded_tiles() -> list[dict]:
 
 
 def get_storage_info() -> dict:
-    """Get storage used by offline tiles (not the mapd binary or its backups)."""
+    """Get storage used by offline tiles (only the offline/ tile tree is counted)."""
     total = 0
     if OSM_OFFLINE.is_dir():
         for f in OSM_OFFLINE.rglob("*"):

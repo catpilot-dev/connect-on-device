@@ -3,18 +3,17 @@
   import Toggle from '../components/Toggle.svelte'
   import Spinner from '../components/Spinner.svelte'
   import ModelPanel from '../components/ModelPanel.svelte'
-  import MapdPanel from '../components/MapdPanel.svelte'
+  import TilePanel from '../components/TilePanel.svelte'
 
   // Panels COD ships itself, which stay reachable regardless of the plugin's
-  // own `panel` flag or enabled state. mapd's panel is really offline tile file
-  // management — downloading and deleting OSM data that speedlimitd reads
-  // directly — so it must not depend on the mapd process running, even though
-  // mapd is normally enabled.
-  const ALWAYS_AVAILABLE_PANEL = new Set(['mapd'])
+  // own `panel` flag or enabled state. The tile panel is offline tile *file*
+  // management: downloading and deleting the OSM tiles speedlimitd reads, so
+  // it stays reachable even when speedlimitd is disabled.
+  const ALWAYS_AVAILABLE_PANEL = new Set(['speedlimitd'])
   import ChevronIcon from '../components/ChevronIcon.svelte'
   import { fetchPlugins, togglePlugin, setPluginParam, deviceReboot, fetchPluginRepo, setPluginRepo, installPluginRepo } from '../api.js'
 
-  let { isOnroad = false, onOpenTiles } = $props()
+  let { onOpenTiles } = $props()
 
   let plugins = $state(null)
   let loading = $state(true)
@@ -306,12 +305,12 @@
               <ModelPanel />
             </div>
           {/if}
-          {#if plugin.id === 'mapd'}
+          {#if plugin.id === 'speedlimitd'}
             <div class="pt-4 border-t border-surface-700 mt-4">
-              <MapdPanel {isOnroad} {onOpenTiles} />
+              <TilePanel {onOpenTiles} />
             </div>
           {/if}
-          {#if plugin.settings?.length}
+          {#if plugin.enabled && plugin.settings?.length}
             <div class="pt-4 border-t border-surface-700 mt-4 space-y-4">
               {#each plugin.settings as setting}
                 {@const pluginDepDisabled = setting.requiresPlugin ? !plugins?.find(p => p.id === setting.requiresPlugin)?.enabled : false}
