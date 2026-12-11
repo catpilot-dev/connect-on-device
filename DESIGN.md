@@ -33,7 +33,7 @@ connect-on-device/
 ├── screenshot_worker.py    # Offroad extraction of onroad screen-capture taps
 ├── clips.py                # Dashcam clip queue, sidecars, encode worker
 ├── render_clip_headless.py # Headless HUD renderer (clip + screenshot modes)
-├── tile_manager.py         # Offline OSM tile download/delete
+├── tile_manager.py         # Offline OSM tile manifest, download (sha256, atomic swap), delete
 ├── health.py               # Startup + periodic self-checks
 ├── handlers/               # REST API handlers
 │   ├── middleware.py       # CORS + onroad safety guard

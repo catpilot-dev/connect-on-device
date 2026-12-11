@@ -8,11 +8,16 @@ from handler_helpers import error_response, parse_json
 import tile_manager
 
 async def handle_tile_list(request: web.Request) -> web.Response:
-    """GET /v1/osm/tiles — list downloaded tiles with storage info."""
+    """GET /v1/osm/tiles — the manifest's cells plus every cell on disk, with storage info.
+
+    {manifest_build, reachable, cells: [{lat, lon, installed, available_build,
+    update_available, size_mb, download_mb}], storage}. An unreachable manifest
+    is not an error: reachable is false and the on-disk cells are still listed.
+    """
     loop = asyncio.get_event_loop()
-    tiles = await loop.run_in_executor(None, tile_manager.get_downloaded_tiles)
+    tiles = await loop.run_in_executor(None, tile_manager.get_tiles)
     storage = await loop.run_in_executor(None, tile_manager.get_storage_info)
-    return web.json_response({"tiles": tiles, "storage": storage})
+    return web.json_response({**tiles, "storage": storage})
 
 
 async def handle_tile_download(request: web.Request) -> web.Response:

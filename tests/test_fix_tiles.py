@@ -13,6 +13,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import tile_manager
+from tests.tile_fakes import (
+  BASE_URL, FakeNet, FakeResp as _FakeResp, add_file, cell_tar, manifest_dict,
+  patched_osm, tar_bytes,
+)
 
 
 def _reset_state(**kw):
@@ -34,146 +38,86 @@ def _clean_state():
 def osm(tmp_path):
   base = tmp_path / "osm"
   base.mkdir()
-  with patch.object(tile_manager, "OSM_BASE", base), \
-       patch.object(tile_manager, "OSM_OFFLINE", base / "offline"), \
-       patch.object(tile_manager, "OSM_TMP", base / "tmp"):
+  with patched_osm(base):
     yield base
 
 
-class _FakeResp:
-  """Minimal urlopen() response serving `body` in fixed-size chunks."""
-
-  def __init__(self, body=b"", chunks=None, on_read=None):
-    self._buf = io.BytesIO(body)
-    self._chunks = chunks
-    self._on_read = on_read
-    self.reads = 0
-
-  def read(self, n=-1):
-    self.reads += 1
-    if self._on_read:
-      self._on_read(self)
-    if self._chunks is not None:
-      if self.reads > len(self._chunks):
-        return b""
-      return self._chunks[self.reads - 1]
-    return self._buf.read(n)
-
-  def info(self):
-    return {}
-
-  def geturl(self):
-    return ""
-
-  def close(self):
-    pass
-
-  def __enter__(self):
-    return self
-
-  def __exit__(self, *a):
-    return False
+@pytest.fixture
+def net():
+  n = FakeNet()
+  with patch("urllib.request.urlopen", n):
+    yield n
 
 
-def _tar_bytes(build):
-  buf = io.BytesIO()
-  with tarfile.open(fileobj=buf, mode="w:gz") as t:
-    build(t)
-  return buf.getvalue()
+def _publish(net, cells):
+  manifest = manifest_dict(cells)
+  net.serve_manifest(manifest)
+  net.serve_cells(cells)
+  return manifest
 
 
 # ─── Item 2: tarball extraction must stay inside the OSM directory ──
 
 class TestTileExtractionContainment:
-  def test_symlink_member_cannot_write_outside(self, osm, tmp_path):
+  def test_symlink_member_cannot_write_outside(self, osm, net, tmp_path):
     victim = tmp_path / "victim"
     victim.mkdir()
 
     def build(t):
-      ti = tarfile.TarInfo("offline/46/120/link")
+      ti = tarfile.TarInfo("offline_hw/46/120/link")
       ti.type = tarfile.SYMTYPE
       ti.linkname = str(victim)
       t.addfile(ti)
-      data = b"pwned"
-      ti = tarfile.TarInfo("offline/46/120/link/owned.txt")
-      ti.size = len(data)
-      t.addfile(ti, io.BytesIO(data))
+      add_file(t, "offline_hw/46/120/link/owned.txt", b"pwned")
 
-    body = _tar_bytes(build)
-    with patch("urllib.request.urlopen", return_value=_FakeResp(body)), \
-         patch("urllib.request.urlretrieve",
-               side_effect=lambda url, dst: Path(dst).write_bytes(body)):
-      with pytest.raises(Exception):
-        tile_manager.download_tile(46, 120)
+    _publish(net, {(46, 120): tar_bytes(build)})
+    with pytest.raises(Exception):
+      tile_manager.download_tile(46, 120)
 
     assert os.listdir(victim) == []
 
-  def test_relative_symlink_escaping_base_is_rejected(self, osm, tmp_path):
+  def test_relative_symlink_escaping_base_is_rejected(self, osm, net, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
 
     def build(t):
-      ti = tarfile.TarInfo("offline/46/120/up")
+      ti = tarfile.TarInfo("offline_hw/46/120/up")
       ti.type = tarfile.SYMTYPE
       ti.linkname = "../../../../outside"
       t.addfile(ti)
-      data = b"pwned"
-      ti = tarfile.TarInfo("offline/46/120/up/owned.txt")
-      ti.size = len(data)
-      t.addfile(ti, io.BytesIO(data))
+      add_file(t, "offline_hw/46/120/up/owned.txt", b"pwned")
 
-    body = _tar_bytes(build)
-    with patch("urllib.request.urlopen", return_value=_FakeResp(body)), \
-         patch("urllib.request.urlretrieve",
-               side_effect=lambda url, dst: Path(dst).write_bytes(body)):
-      with pytest.raises(Exception):
-        tile_manager.download_tile(46, 120)
+    _publish(net, {(46, 120): tar_bytes(build)})
+    with pytest.raises(Exception):
+      tile_manager.download_tile(46, 120)
 
     assert os.listdir(outside) == []
 
-  def test_normal_tile_extracts(self, osm):
-    def build(t):
-      data = b"\x00" * 100
-      ti = tarfile.TarInfo("offline/46/120/data.bin")
-      ti.size = len(data)
-      t.addfile(ti, io.BytesIO(data))
+  def test_normal_tile_extracts(self, osm, net):
+    _publish(net, {(46, 120): cell_tar(46, 120, {"data.bin": b"\x00" * 100})})
 
-    body = _tar_bytes(build)
-    with patch("urllib.request.urlopen", return_value=_FakeResp(body)), \
-         patch("urllib.request.urlretrieve",
-               side_effect=lambda url, dst: Path(dst).write_bytes(body)):
-      assert tile_manager.download_tile(46, 120) is True
+    assert tile_manager.download_tile(46, 120) is True
 
-    assert (osm / "offline" / "46" / "120" / "data.bin").stat().st_size == 100
+    assert (osm / "offline_hw" / "46" / "120" / "data.bin").stat().st_size == 100
     assert not (osm / "tmp" / "46_120.tar.gz").exists()
 
 
 # ─── Item 9: downloads bounded by a timeout and cancellable mid-tile ─
 
 class TestTileDownloadTimeoutAndCancel:
-  def test_download_uses_a_socket_timeout(self, osm):
-    def build(t):
-      ti = tarfile.TarInfo("offline/46/120/d")
-      ti.size = 1
-      t.addfile(ti, io.BytesIO(b"x"))
+  def test_download_uses_a_socket_timeout(self, osm, net):
+    _publish(net, {(46, 120): cell_tar(46, 120, {"d": b"x"})})
 
-    body = _tar_bytes(build)
-    calls = []
+    tile_manager.download_tile(46, 120)
 
-    def fake_urlopen(url, *args, **kwargs):
-      calls.append((args, kwargs))
-      return _FakeResp(body)
+    assert net.kwargs, "download must go through urlopen"
+    for args, kwargs in net.kwargs:   # manifest and archive alike
+      timeout = kwargs.get("timeout", args[1] if len(args) > 1 else None)
+      assert isinstance(timeout, (int, float)) and timeout > 0
 
-    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
-      tile_manager.download_tile(46, 120)
-
-    assert calls, "download must go through urlopen"
-    args, kwargs = calls[0]
-    timeout = kwargs.get("timeout", args[1] if len(args) > 1 else None)
-    assert isinstance(timeout, (int, float)) and timeout > 0
-
-  def test_cancel_is_honoured_between_chunks(self, osm):
+  def test_cancel_is_honoured_between_chunks(self, osm, net):
     _reset_state(active=True, total=1)
+    _publish(net, {(46, 120): cell_tar(46, 120, {"d": b"x"})})
     chunks = [b"x" * 1024] * 1000
 
     def cancel_on_first_read(resp):
@@ -181,8 +125,8 @@ class TestTileDownloadTimeoutAndCancel:
         tile_manager.cancel_download()
 
     resp = _FakeResp(chunks=chunks, on_read=cancel_on_first_read)
-    with patch("urllib.request.urlopen", return_value=resp):
-      tile_manager.download_tiles([{"lat": 46, "lon": 120}])
+    net.routes[BASE_URL + "46_120.tar.gz"] = lambda url: resp
+    tile_manager.download_tiles([{"lat": 46, "lon": 120}])
 
     assert resp.reads < 10
     progress = tile_manager.get_progress()
@@ -246,7 +190,7 @@ class TestTileDownloadSingleFlight:
 
 class TestStorageCountsTilesOnly:
   def test_files_outside_offline_dir_are_excluded(self, osm):
-    tile = osm / "offline" / "46" / "120"
+    tile = osm / "offline_hw" / "46" / "120"
     tile.mkdir(parents=True)
     (tile / "data.bin").write_bytes(b"\x00" * (1024 * 1024))
     (osm / "stray_binary").write_bytes(b"\x00" * (20 * 1024 * 1024))
@@ -258,3 +202,63 @@ class TestStorageCountsTilesOnly:
     info = tile_manager.get_storage_info()
     assert info["total_mb"] == 1.0
     assert info["tile_count"] == 1
+
+
+# ─── Handler shape and startup recovery ─────────────────────────────
+
+class TestTileListHandler:
+  @pytest.mark.asyncio
+  async def test_list_returns_cells_manifest_build_and_storage(self, client, osm, net):
+    c = await client
+    _publish(net, {(46, 120): cell_tar(46, 120, {"d": b"x"})})
+    (osm / "offline_hw" / "30" / "120").mkdir(parents=True)
+
+    resp = await c.get("/v1/osm/tiles")
+
+    assert resp.status == 200
+    body = await resp.json()
+    assert body["reachable"] is True
+    assert body["manifest_build"] == "2026.12.01"
+    assert {(t["lat"], t["lon"]): t["installed"] for t in body["cells"]} == {
+      (46, 120): "none", (30, 120): "unknown"}
+    assert "total_mb" in body["storage"]
+
+  @pytest.mark.asyncio
+  async def test_list_when_manifest_unreachable(self, client, osm, net):
+    import urllib.error
+    c = await client
+    net.routes[tile_manager.MANIFEST_URL] = urllib.error.URLError("no network")
+    (osm / "offline_hw" / "30" / "120").mkdir(parents=True)
+
+    resp = await c.get("/v1/osm/tiles")
+
+    assert resp.status == 200
+    body = await resp.json()
+    assert body["reachable"] is False
+    assert [(t["lat"], t["lon"]) for t in body["cells"]] == [(30, 120)]
+
+
+class TestStartupRecovery:
+  @pytest.mark.asyncio
+  async def test_server_runs_tile_recovery_on_startup(self, tmp_path):
+    import server
+    app = server.create_app(str(tmp_path), str(tmp_path / "_static"))
+    called = []
+    with patch.object(tile_manager, "recover", lambda: called.append(1)):
+      for hook in app.on_startup:
+        if getattr(hook, "__name__", "") == "_recover_tiles":
+          await hook(app)
+    assert called == [1]
+
+  @pytest.mark.asyncio
+  async def test_recovery_failure_does_not_stop_startup(self, tmp_path):
+    import server
+    app = server.create_app(str(tmp_path), str(tmp_path / "_static"))
+
+    def boom():
+      raise OSError("read-only filesystem")
+
+    with patch.object(tile_manager, "recover", boom):
+      hooks = [h for h in app.on_startup if getattr(h, "__name__", "") == "_recover_tiles"]
+      assert hooks
+      await hooks[0](app)   # must not raise

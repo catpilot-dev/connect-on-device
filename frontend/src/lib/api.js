@@ -485,6 +485,11 @@ export async function downloadModel(type, modelId) {
 
 // ── OSM tile management ────────────────────────────────────
 
+// -> {manifest_build, reachable, cells: [{lat, lon, installed, available_build,
+//     update_available, size_mb, download_mb}], storage: {total_mb, tile_count}}
+// `installed` is 'none', a build string, or 'unknown' (on disk, no build record).
+// `reachable` false means the tile manifest could not be fetched; cells then
+// lists only what is on disk.
 export async function fetchTileList() {
   const res = await fetch('/v1/osm/tiles')
   if (!res.ok) throw await responseError(res, 'fetchTileList')

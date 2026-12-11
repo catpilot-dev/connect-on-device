@@ -116,6 +116,7 @@ from handlers import (
     handle_clip_delete,
 )
 import clips
+import tile_manager
 from config import COD_CLIPS_DIR
 from route_store import DEFAULT_DATA_DIR, DEFAULT_PORT, RouteStore
 from screenshot_worker import screenshot_worker
@@ -177,6 +178,18 @@ async def _startup(app: web.Application):
 
 
 
+async def _recover_tiles(app: web.Application):
+    """Finish or undo a tile refresh that a crash or power loss interrupted.
+
+    Runs before the first request, so no download can be mid-swap. A failure
+    here must not keep the server from starting.
+    """
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, tile_manager.recover)
+    except Exception:
+        logger.exception("OSM tile recovery failed")
+
+
 async def _shutdown(app: web.Application):
     """Clean shutdown — cancel the background tasks started in _startup."""
     for name in ("cleanup_task", "health_task", "screenshot_task", "clip_task"):
@@ -202,6 +215,7 @@ def create_app(data_dir: str, static_dir: str) -> web.Application:
     app["clips_encoder"] = "none"
     app["static_dir"] = Path(static_dir)
 
+    app.on_startup.append(_recover_tiles)
     app.on_startup.append(_startup)
     app.on_shutdown.append(_shutdown)
 

@@ -16,7 +16,11 @@
   const tileConfig = getTileConfig()
 
   // State
-  let downloaded = $state([])
+  // Every cell the manifest offers plus every cell on disk (see GET /v1/osm/tiles):
+  // {lat, lon, installed: 'none' | <build> | 'unknown', available_build, update_available, size_mb, download_mb}
+  let cells = $state([])
+  let manifestBuild = $state(null)
+  let reachable = $state(true)
   let selected = $state([])
   let selectedForDelete = $state([])
   let storage = $state({ total_mb: 0, tile_count: 0 })
@@ -30,10 +34,39 @@
   const LON_MIN = 72, LON_MAX = 136
   const GRID_STEP = 2
 
+  const downloaded = $derived(cells.filter(c => c.installed !== 'none'))
+  // Installed cells the current build offers: what "Refresh all installed" fetches
+  const refreshable = $derived(downloaded.filter(c => c.available_build))
+  const updateCount = $derived(cells.filter(c => c.update_available).length)
+  const unknownCount = $derived(cells.filter(c => c.installed === 'unknown').length)
+  const refreshMb = $derived(
+    Math.round(refreshable.reduce((sum, c) => sum + (c.download_mb || 0), 0) * 10) / 10
+  )
+
   function tileKey(lat, lon) { return `${lat},${lon}` }
 
+  function cellAt(lat, lon) {
+    return cells.find(c => c.lat === lat && c.lon === lon)
+  }
+
+  // 'update' | 'installed' | 'unknown' | 'offered' | 'none'
+  function cellStatus(c) {
+    if (!c) return 'none'
+    if (c.installed === 'none') return c.available_build ? 'offered' : 'none'
+    if (c.installed === 'unknown') return 'unknown'
+    return c.update_available ? 'update' : 'installed'
+  }
+
+  function applyList(data) {
+    cells = data.cells || []
+    manifestBuild = data.manifest_build || null
+    reachable = data.reachable !== false
+    storage = data.storage
+  }
+
   function isDownloaded(lat, lon) {
-    return downloaded.some(t => t.lat === lat && t.lon === lon)
+    const c = cellAt(lat, lon)
+    return !!c && c.installed !== 'none'
   }
 
   function isSelected(lat, lon) {
@@ -55,7 +88,8 @@
         selectedForDelete = [...selectedForDelete, { lat, lon }]
       }
     } else {
-      // Toggle download selection for empty tiles
+      // Toggle download selection for empty tiles. Only cells the build offers can be fetched.
+      if (cellStatus(cellAt(lat, lon)) !== 'offered') return
       const idx = selected.findIndex(t => t.lat === lat && t.lon === lon)
       if (idx >= 0) {
         selected = selected.filter((_, i) => i !== idx)
@@ -74,11 +108,35 @@
 
   const TILE_WEIGHT = 1
 
+  const COLOR_INSTALLED = '#22c55e'
+  const COLOR_UPDATE = '#f59e0b'
+  const COLOR_UNKNOWN = '#a78bfa'
+
   function tileStyle(lat, lon) {
     if (isSelectedForDelete(lat, lon)) return { color: '#ef4444', weight: TILE_WEIGHT, fillOpacity: 0.28 }
-    if (isDownloaded(lat, lon)) return { color: '#22c55e', weight: TILE_WEIGHT, fillOpacity: 0.14 }
+    const status = cellStatus(cellAt(lat, lon))
+    if (status === 'update') return { color: COLOR_UPDATE, weight: TILE_WEIGHT, fillOpacity: 0.18 }
+    if (status === 'unknown') return { color: COLOR_UNKNOWN, weight: TILE_WEIGHT, fillOpacity: 0.16 }
+    if (status === 'installed') return { color: COLOR_INSTALLED, weight: TILE_WEIGHT, fillOpacity: 0.14 }
     if (isSelected(lat, lon)) return { color: '#3b82f6', weight: TILE_WEIGHT, fillOpacity: 0.20 }
+    // Offered but not installed: faintly marked, so it is clear where a download is possible
+    if (status === 'offered') return { color: '#3a4254', weight: TILE_WEIGHT, fillOpacity: 0.07 }
     return { color: '#3a4254', weight: TILE_WEIGHT, fillOpacity: 0.01 }
+  }
+
+  function tileTooltip(lat, lon) {
+    const c = cellAt(lat, lon)
+    const status = cellStatus(c)
+    const name = tileName(lat, lon)
+    let label = name ? `${name}` : `${lat}, ${lon}`
+    const size = c?.size_mb ?? '?'
+    if (status === 'installed') label += ` — installed (${c.installed}) — ${size} MB`
+    else if (status === 'update') label += ` — update available (${c.available_build}) — ${size} MB`
+    else if (status === 'unknown') label += ` — installed (build unknown) — ${size} MB`
+    else if (isSelected(lat, lon)) label += ' — selected'
+    else if (status === 'offered') label += ` — ${c.download_mb} MB to download`
+    else if (reachable && manifestBuild) label += ' — not in the current build'
+    return label
   }
 
   function updateGrid() {
@@ -109,14 +167,7 @@
           toggleTile(lat, lon)
         })
 
-        // Tooltip
-        const dl = isDownloaded(lat, lon)
-        const size = dl ? downloaded.find(t => t.lat === lat && t.lon === lon)?.size_mb : null
-        const name = tileName(lat, lon)
-        let label = name ? `${name}` : `${lat}, ${lon}`
-        if (dl) label += ` — ${size ?? '?'} MB`
-        else if (isSelected(lat, lon)) label += ' — selected'
-        rect.bindTooltip(label, { sticky: true, className: 'tile-tooltip' })
+        rect.bindTooltip(tileTooltip(lat, lon), { sticky: true, className: 'tile-tooltip' })
 
         rect.addTo(map)
         gridLayers.push(rect)
@@ -135,9 +186,7 @@
 
   async function refresh() {
     try {
-      const data = await fetchTileList()
-      downloaded = data.tiles
-      storage = data.storage
+      applyList(await fetchTileList())
       updateGrid()
     } catch (e) {
       error = e.message
@@ -155,23 +204,23 @@
     }
   }
 
-  // Re-downloading every tile is a large transfer, so state the size and make
-  // the user confirm or abort rather than firing on a single click.
+  // Re-downloading every installed cell is a large transfer, so state the size
+  // and make the user confirm or abort rather than firing on a single click.
   let confirmRefresh = $state(false)
 
   function armRefresh() {
-    if (downloaded.length === 0 || progress.active || isOnroad) return
+    if (refreshable.length === 0 || progress.active || isOnroad) return
     confirmRefresh = true
   }
 
   async function refreshDownloaded() {
     confirmRefresh = false
-    if (downloaded.length === 0 || progress.active || isOnroad) return
+    if (refreshable.length === 0 || progress.active || isOnroad) return
     error = null
     try {
-      // download_tile always fetches and overwrites, so this repairs stale or
-      // corrupt tiles in place — no need to delete them first.
-      await startTileDownload(downloaded.map(t => ({ lat: t.lat, lon: t.lon })))
+      // Each cell is fetched, checked against its sha256 and swapped in whole,
+      // so this also repairs stale or corrupt cells in place.
+      await startTileDownload(refreshable.map(t => ({ lat: t.lat, lon: t.lon })))
       startPolling()
     } catch (e) {
       error = e.message
@@ -258,9 +307,7 @@
     resizeObserver.observe(mapContainer)
 
     try {
-      const data = await fetchTileList()
-      downloaded = data.tiles
-      storage = data.storage
+      applyList(await fetchTileList())
 
       // Check if download is active
       progress = await fetchTileProgress()
@@ -336,6 +383,30 @@
     {#if error}
       <div class="text-engage-red text-xs">{error}</div>
     {/if}
+    <!-- Build and per-cell state -->
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-400">
+      {#if reachable && manifestBuild}
+        <span title="Build date of the published catpilot map tiles">Latest build {manifestBuild}</span>
+      {:else}
+        <span class="text-amber-400">Can't check for updates (no connection to the tile server)</span>
+      {/if}
+      <span class="inline-flex items-center gap-1">
+        <span class="inline-block w-2 h-2 rounded-sm" style="background:#22c55e"></span>
+        installed ({downloaded.length - updateCount - unknownCount})
+      </span>
+      {#if updateCount > 0}
+        <span class="inline-flex items-center gap-1 text-amber-400">
+          <span class="inline-block w-2 h-2 rounded-sm" style="background:#f59e0b"></span>
+          update available ({manifestBuild}): {updateCount}
+        </span>
+      {/if}
+      {#if unknownCount > 0}
+        <span class="inline-flex items-center gap-1" title="On the device without a build record, for example tiles copied by hand. Refresh to replace them with the published build.">
+          <span class="inline-block w-2 h-2 rounded-sm" style="background:#a78bfa"></span>
+          installed (build unknown): {unknownCount}
+        </span>
+      {/if}
+    </div>
     {#if isOnroad && !progress.active}
       <div class="text-surface-400 text-xs">Downloading and deleting tiles is unavailable while driving.</div>
     {/if}
@@ -369,7 +440,7 @@
         {#if confirmRefresh}
           <div class="flex-1 flex items-center justify-center gap-2">
             <span class="text-xs text-surface-200">
-              Re-download {downloaded.length} tile{downloaded.length === 1 ? '' : 's'} — {storage.total_mb} MB?
+              Re-download {refreshable.length} installed tile{refreshable.length === 1 ? '' : 's'} — about {refreshMb} MB?
             </span>
             <button
               class="px-3 py-1.5 text-xs rounded-lg bg-engage-blue text-white hover:bg-engage-blue/80 transition-colors"
@@ -417,11 +488,13 @@
         {#if downloaded.length > 0 && !confirmRefresh}
           <button
             class="shrink-0 px-3 py-1.5 text-xs rounded-lg bg-engage-blue text-white hover:bg-engage-blue/80 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-            disabled={isOnroad}
+            disabled={isOnroad || refreshable.length === 0}
             onclick={armRefresh}
-            title="Re-download all {downloaded.length} tiles ({storage.total_mb} MB)"
+            title={refreshable.length === 0
+              ? "No installed tile is offered by the current build"
+              : `Re-download ${refreshable.length} installed tiles (about ${refreshMb} MB) from build ${manifestBuild}`}
           >
-            Refresh
+            Refresh all installed
           </button>
         {/if}
 
