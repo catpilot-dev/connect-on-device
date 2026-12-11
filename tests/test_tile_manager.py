@@ -615,3 +615,110 @@ class TestPfeiferRemoved:
         tiles = tile_manager.get_tiles()
         assert {(c["lat"], c["lon"]) for c in tiles["cells"]} == {(32, 120)}
         assert tile_manager.get_storage_info()["tile_count"] == 0
+
+
+# ─── Refresh all installed, and batches ─────────────────────────────
+
+class TestRefreshInstalled:
+    def test_refresh_skips_up_to_date_cells(self, osm, net):
+        cells = {(lat, 120): cell_tar(lat, 120, NEW) for lat in (30, 32, 34, 36, 38)}
+        _publish(net, cells)
+        for lat in (30, 32, 34, 36):
+            write_cell(osm, lat, 120, OLD)
+        (osm / "offline_hw" / "installed.json").write_text(json.dumps({"cells": {
+            "30_120": {"build": "2026.12.01"},   # current: skipped
+            "32_120": {"build": "2026.11.01"},   # update available: refreshed
+            "34_120": {"build": "2026.12.01"},   # current: skipped
+            # 36_120: on disk, no record -> unknown: refreshed
+        }}))                                     # 38_120: not installed: not a refresh
+
+        tiles = tile_manager.get_tiles()
+        flagged = {(c["lat"], c["lon"]) for c in tiles["cells"] if c["needs_refresh"]}
+        assert flagged == {(32, 120), (36, 120)}
+        assert tile_manager.refresh_candidates() == [
+            {"lat": 32, "lon": 120}, {"lat": 36, "lon": 120}]
+
+    def test_refresh_skips_installed_cells_the_build_does_not_offer(self, osm, net):
+        _publish(net, {(30, 120): cell_tar(30, 120, NEW)})
+        write_cell(osm, 40, 100, OLD)   # on disk, not offered
+        assert tile_manager.refresh_candidates() == []
+
+    def test_refresh_candidates_empty_when_manifest_unreachable(self, osm, net):
+        write_cell(osm, 30, 120, OLD)
+        net.routes[MANIFEST_URL] = urllib.error.URLError("offline")
+        assert tile_manager.refresh_candidates() == []
+
+
+class TestBatch:
+    def _three_cells(self, osm, net):
+        cells = {(lat, 120): cell_tar(lat, 120, NEW) for lat in (30, 32, 34)}
+        _publish(net, cells)
+        return cells
+
+    def test_batch_continues_after_failure_and_reports_all(self, osm, net):
+        cells = self._three_cells(osm, net)
+        write_cell(osm, 30, 120, OLD)
+        net.routes[BASE_URL + "30_120.tar.gz"] = cells[(30, 120)][:-20]   # sha mismatch
+        net.routes[BASE_URL + "34_120.tar.gz"] = http_error(BASE_URL + "34_120.tar.gz", 500)
+
+        tile_manager.download_tiles([{"lat": 30, "lon": 120}, {"lat": 32, "lon": 120},
+                                     {"lat": 34, "lon": 120}])
+
+        p = tile_manager.get_progress()
+        assert p["active"] is False
+        assert p["done"] == 3                 # every cell was attempted
+        assert p["error"].startswith("2 of 3 cells failed: ")
+        assert "30,120 (" in p["error"] and "sha256" in p["error"]
+        assert "34,120 (" in p["error"]
+        assert "32,120" not in p["error"]
+        # the good cell was installed, the failed one kept its old data
+        assert (osm / "offline_hw" / "32" / "120" / "1_1").read_bytes() == b"new tile"
+        assert (osm / "offline_hw" / "30" / "120" / "1_1").read_bytes() == b"old tile"
+
+    def test_batch_without_failures_has_no_error(self, osm, net):
+        self._three_cells(osm, net)
+        tile_manager.download_tiles([{"lat": 30, "lon": 120}, {"lat": 32, "lon": 120}])
+        p = tile_manager.get_progress()
+        assert p["error"] is None and p["done"] == 2 and p["active"] is False
+
+    def test_cancel_still_stops_batch(self, osm, net):
+        cells = self._three_cells(osm, net)
+        n = {"calls": 0}
+        real = tile_manager.download_tile
+
+        def cancel_after_first(lat, lon):
+            n["calls"] += 1
+            result = real(lat, lon)
+            tile_manager.cancel_download()
+            return result
+
+        with patch.object(tile_manager, "download_tile", cancel_after_first):
+            tile_manager.download_tiles([{"lat": 30, "lon": 120}, {"lat": 32, "lon": 120},
+                                         {"lat": 34, "lon": 120}])
+
+        assert n["calls"] == 1
+        p = tile_manager.get_progress()
+        assert p["active"] is False
+        assert (osm / "offline_hw" / "30" / "120").exists()
+        assert not (osm / "offline_hw" / "32" / "120").exists()
+
+    def test_cancel_after_a_failure_stops_and_keeps_the_failure(self, osm, net):
+        cells = self._three_cells(osm, net)
+        net.routes[BASE_URL + "30_120.tar.gz"] = cells[(30, 120)][:-20]
+        real = tile_manager.download_tile
+        n = {"calls": 0}
+
+        def wrapped(lat, lon):
+            n["calls"] += 1
+            try:
+                return real(lat, lon)
+            finally:
+                tile_manager.cancel_download()
+
+        with patch.object(tile_manager, "download_tile", wrapped):
+            tile_manager.download_tiles([{"lat": 30, "lon": 120}, {"lat": 32, "lon": 120}])
+
+        assert n["calls"] == 1
+        p = tile_manager.get_progress()
+        assert p["active"] is False
+        assert p["error"].startswith("1 of 2 cells failed: 30,120")

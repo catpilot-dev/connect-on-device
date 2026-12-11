@@ -228,11 +228,25 @@ def get_storage_info() -> dict:
     }
 
 
+def _needs_refresh(installed: str, available: str | None) -> bool:
+    """"Refresh all installed" fetches cells with an update or of unknown build.
+
+    Cells already at the manifest's build, not installed, or not offered are skipped.
+    """
+    return bool(available) and installed != "none" and installed != available
+
+
+def refresh_candidates() -> list[dict]:
+    """The cells "Refresh all installed" fetches: [{lat, lon}]. Empty when offline."""
+    return [{"lat": c["lat"], "lon": c["lon"]} for c in get_tiles()["cells"]
+            if c["needs_refresh"]]
+
+
 def get_tiles() -> dict:
     """What the Map Tiles page shows.
 
     {manifest_build, reachable, cells: [{lat, lon, installed, available_build,
-    update_available, size_mb, download_mb}]}. Lists every cell the manifest
+    update_available, needs_refresh, size_mb, download_mb}]}. Lists every cell the manifest
     offers plus every cell on disk, so on-disk cells stay visible (and can be
     deleted) when the manifest is unreachable or does not offer them.
 
@@ -266,6 +280,7 @@ def get_tiles() -> dict:
             "available_build": available,
             "update_available": bool(available) and installed not in ("none", "unknown")
                                 and installed != available,
+            "needs_refresh": _needs_refresh(installed, available),
             "size_mb": round(disk["bytes"] / (1024 * 1024), 1) if disk else 0,
             "download_mb": round(entry.get("bytes", 0) / (1024 * 1024), 1) if entry else 0,
         })
@@ -482,32 +497,36 @@ def download_tiles(tile_list: list[dict]) -> None:
         _state.update(active=True, total=len(tile_list), done=0,
                       current=None, error=None)
 
+    failures = []
+
+    def finish():
+        with _state_lock:
+            if failures:
+                _state["error"] = (
+                    f"{len(failures)} of {len(tile_list)} cells failed: "
+                    + "; ".join(f"{k} ({msg})" for k, msg in failures))
+            _state["active"] = False
+            _state["current"] = None
+
     for tile in tile_list:
+        key = f"{tile['lat']},{tile['lon']}"
         with _state_lock:
             if _state["cancelled"]:
-                _state["active"] = False
-                return
-            _state["current"] = f"{tile['lat']},{tile['lon']}"
+                break
+            _state["current"] = key
 
         try:
             download_tile(tile["lat"], tile["lon"])
         except DownloadCancelled:
-            with _state_lock:
-                _state["active"] = False
-                _state["current"] = None
-            return
+            break
         except Exception as e:
-            with _state_lock:
-                _state["error"] = f"Tile {tile['lat']},{tile['lon']}: {e}"
-                _state["active"] = False
-            return
+            # One bad cell must not block the rest; every failure is reported at the end.
+            failures.append((key, str(e)))
 
         with _state_lock:
             _state["done"] += 1
 
-    with _state_lock:
-        _state["active"] = False
-        _state["current"] = None
+    finish()
 
 
 def claim_download(total: int) -> bool:

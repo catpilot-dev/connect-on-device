@@ -11,7 +11,7 @@ async def handle_tile_list(request: web.Request) -> web.Response:
     """GET /v1/osm/tiles — the manifest's cells plus every cell on disk, with storage info.
 
     {manifest_build, reachable, cells: [{lat, lon, installed, available_build,
-    update_available, size_mb, download_mb}], storage}. An unreachable manifest
+    update_available, needs_refresh, size_mb, download_mb}], storage}. An unreachable manifest
     is not an error: reachable is false and the on-disk cells are still listed.
     """
     loop = asyncio.get_event_loop()

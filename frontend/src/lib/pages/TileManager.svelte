@@ -35,8 +35,9 @@
   const GRID_STEP = 2
 
   const downloaded = $derived(cells.filter(c => c.installed !== 'none'))
-  // Installed cells the current build offers: what "Refresh all installed" fetches
-  const refreshable = $derived(downloaded.filter(c => c.available_build))
+  // What "Refresh all installed" fetches: cells with an update or of unknown build.
+  // The backend decides (needs_refresh); cells already at the latest build are skipped.
+  const refreshable = $derived(cells.filter(c => c.needs_refresh))
   const updateCount = $derived(cells.filter(c => c.update_available).length)
   const unknownCount = $derived(cells.filter(c => c.installed === 'unknown').length)
   const refreshMb = $derived(
@@ -440,7 +441,7 @@
         {#if confirmRefresh}
           <div class="flex-1 flex items-center justify-center gap-2">
             <span class="text-xs text-surface-200">
-              Re-download {refreshable.length} installed tile{refreshable.length === 1 ? '' : 's'} — about {refreshMb} MB?
+              Re-download {refreshable.length} tile{refreshable.length === 1 ? '' : 's'} needing a refresh — about {refreshMb} MB?
             </span>
             <button
               class="px-3 py-1.5 text-xs rounded-lg bg-engage-blue text-white hover:bg-engage-blue/80 transition-colors"
@@ -491,8 +492,8 @@
             disabled={isOnroad || refreshable.length === 0}
             onclick={armRefresh}
             title={refreshable.length === 0
-              ? "No installed tile is offered by the current build"
-              : `Re-download ${refreshable.length} installed tiles (about ${refreshMb} MB) from build ${manifestBuild}`}
+              ? "All installed tiles are already at the latest build"
+              : `Re-download ${refreshable.length} tiles that have an update or an unknown build (about ${refreshMb} MB) from build ${manifestBuild}`}
           >
             Refresh all installed
           </button>
