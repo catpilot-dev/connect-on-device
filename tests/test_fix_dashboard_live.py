@@ -124,9 +124,12 @@ def test_poller_survives_a_message_it_cannot_read(monkeypatch, caplog):
 # ─── the socket itself ───────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_socket_closes_when_the_client_closes(client):
+async def test_socket_closes_when_the_client_closes(client, monkeypatch):
     """The handler must read the socket: an unread close frame leaves the
     server streaming and the client's close handshake waiting forever."""
+    # Stream the mock telemetry: with a real openpilot tree on the path the live
+    # SubMaster path would wait for a driving stack that is not running here.
+    monkeypatch.setitem(sys.modules, "openpilot.cereal.messaging", None)
     c = await client
     ws = await c.ws_connect("/ws/dashboard")
     msg = await asyncio.wait_for(ws.receive_json(), 2)
