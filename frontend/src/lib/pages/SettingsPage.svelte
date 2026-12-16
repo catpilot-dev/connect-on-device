@@ -249,7 +249,6 @@
 
   const TOGGLE_DEFS = [
     { key: 'OpenpilotEnabledToggle', label: 'Enable openpilot' },
-    { key: 'ExperimentalMode', label: 'Experimental Mode' },
     { key: 'DisengageOnAccelerator', label: 'Disengage on Accelerator Pedal' },
     { key: 'IsLdwEnabled', label: 'Lane Departure Warnings' },
     { key: 'AlwaysOnDM', label: 'Always-On Driver Monitoring' },

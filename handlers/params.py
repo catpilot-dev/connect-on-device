@@ -40,7 +40,7 @@ async def handle_lateral_delay(request: web.Request) -> web.Response:
 # ── Toggles panel ─────────────────────────────────────────────
 
 TOGGLE_PARAMS = [
-    "OpenpilotEnabledToggle", "ExperimentalMode",
+    "OpenpilotEnabledToggle",
     "DisengageOnAccelerator", "IsLdwEnabled", "AlwaysOnDM",
     "RecordFront", "RecordAudio", "IsMetric", "LongitudinalPersonality",
     # Cat-eye headless mode

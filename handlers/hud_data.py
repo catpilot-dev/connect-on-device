@@ -385,7 +385,6 @@ def _extract_hud_segment(qlog_path: str, seg_num: int, calib_rpy=None, height=No
                             "alertType": str(sd.alertType),
                             "alertStatus": sd.alertStatus.raw if hasattr(sd.alertStatus, 'raw') else int(sd.alertStatus),
                             "alertSize": sd.alertSize.raw if hasattr(sd.alertSize, 'raw') else int(sd.alertSize),
-                            "exp": bool(sd.experimentalMode),
                         })
 
                     # Plugin HUD elements from the bus_logger rlog record

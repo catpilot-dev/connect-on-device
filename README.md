@@ -27,7 +27,7 @@ Open **http://catpilot.local/** (or `http://<comma_device_ip>/`) in any browser 
 - **Dashcam clips** — hardware-transcoded H.264 clips of any ≤2 min window, for sharing or insurance claims (openpilot 0.11.2+)
 - **Note taking** — add notes to any route for documentation, debugging, or personal reference
 - **Plugin management** — enable/disable plugins without SSH
-- **Settings** — driving personality, speed limit offsets, experimental mode, SSH keys, and more
+- **Settings** — driving personality, speed limit offsets, SSH keys, and more
 - **Model management** — swap driving models, check for updates, download new ones
 - **Map tiles** — download/manage offline OSM tiles
 - **Software updates** — check, download, install openpilot updates and switch branches

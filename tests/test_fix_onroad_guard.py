@@ -148,7 +148,7 @@ async def test_locked_toggle_writable_offroad(client, isolate_params):
 @pytest.mark.parametrize("key,value,stored", [
     ("IsMetric", True, "1"),
     ("LongitudinalPersonality", 1, "1"),
-    ("ExperimentalMode", True, "1"),
+    ("DisengageOnAccelerator", True, "1"),
 ])
 async def test_unlocked_toggle_writable_onroad(client, onroad, key, value, stored):
     c = await client
@@ -375,3 +375,13 @@ async def test_every_registered_route_reaches_handler_offroad(stub_client, app, 
             if resp.status == 409:
                 refused.append(f"{method} {path}")
     assert not refused, refused
+
+
+@pytest.mark.asyncio
+async def test_experimental_mode_is_not_a_toggle(client, isolate_params):
+    """openpilot v1.0 deleted the ExperimentalMode param (autospeed is always on)."""
+    c = await client
+    assert "ExperimentalMode" not in await (await c.get("/v1/toggles")).json()
+    resp = await c.post("/v1/toggles", json={"key": "ExperimentalMode", "value": True})
+    assert resp.status == 400
+    assert not (isolate_params / "ExperimentalMode").exists()

@@ -197,7 +197,8 @@
     if (!frame.brand) return
     // ExpButton geometry: 192px button at (w - 30 - 192, 30); 30%-black
     // circle; green #4CAF50 ring (width 12) when lane_keeping is anchored
-    // while engaged; color emblem in experimental mode, white icon otherwise.
+    // while engaged; white icon (experimental mode, which used the color emblem,
+    // no longer exists since openpilot v1.0).
     const size = 192 * sx
     const r = size / 2
     const cx = w - (30 + 192 / 2) * sx
@@ -214,7 +215,7 @@
       ctx.arc(cx, cy, r - ctx.lineWidth / 2, 0, Math.PI * 2)
       ctx.stroke()
     }
-    const img = getEmblem(frame.brand, frame.exp ? 'color' : 'white')
+    const img = getEmblem(frame.brand, 'white')
     if (img) {
       // 12px gap between emblem edge and circle boundary (stock resize rule)
       const target = size - 24 * sx
