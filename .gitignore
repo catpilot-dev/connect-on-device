@@ -6,7 +6,7 @@ node_modules/
 frontend/node_modules/
 frontend/.svelte-kit/
 static/
-# Generated raylib artifacts — the build script and patch beside them are tracked
+# Leftover patched-raylib build artifacts (the patched raylib build was dropped for openpilot v1.0)
 build/raylib/
 build/*.tar.gz
 test_overlay.png

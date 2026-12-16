@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Render openpilot UI HUD to MP4 — headless EGL backend.
+"""Render openpilot UI HUD to MP4 -- headless CPU backend.
 
-Thin wrapper around catpilot's tools/clip/run.py clip() function.
+Thin wrapper around catpilot's openpilot/tools/clip/run.py clip() function.
 Uses the stock clip pipeline (log loading, SubMaster mocking, VIPC feeding)
-with headless rendering via OPENPILOT_UI_NULL_EGL=1.
+and openpilot's own RECORD encoder in gui_app.
 
-No DRM master needed — the live openpilot UI continues running.
+Since openpilot v1.0 the UI draws on the CPU (raylib_nb), so the render needs
+no GPU, no EGL and no DRM master: the live openpilot UI keeps running. The
+`headless` backend of the raylib_nb wheel has no window system at all;
+_use_headless_raylib() selects it (on AGNOS the default would be the `comma`
+backend, which opens the display).
 
 Requires:
-  - Patched raylib .so at /data/connect-on-device/lib/ (GLFW null platform + Adreno GBM/EGL)
-  - tools/clip/run.py in openpilot (provides the clip() function)
+  - raylib_nb with its headless backend (comma-deps-raylib wheel, in the venv)
+  - openpilot/tools/clip/run.py (provides clip() and setup_env())
 """
 
 import argparse
@@ -19,7 +23,7 @@ import sys
 import signal
 from pathlib import Path
 
-from config import OPENPILOT_DIR
+from config import OPENPILOT_DIR, PLUGINS_RUNTIME_DIR
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
@@ -130,22 +134,31 @@ def _patch_plugin_bus_for_replay():
     print("Patched PluginSub for replay (reads from SubMaster pluginBusLog)", file=sys.stderr)
 
 
-def _force_camera_texture_path():
-    """Make the road camera view use texture copies instead of EGL images.
+def _use_headless_raylib():
+    """Select raylib_nb's headless backend, before anything imports raylib_nb.
 
-    On comma hardware the camera view imports VisionIPC dmabufs as EGL images,
-    which fails on the headless pbuffer context (EGL_BAD_MATCH): the camera
-    renders black. It binds COMMA_HARDWARE (and picks its shader) at import
-    time, so clear the flag before any UI module is imported. Nothing is
-    imported here: application.py reads RECORD/BIG/OFFSCREEN at import, and
-    plugin hooks must be registered before ui_state loads.
-
-    The flag stays off for this process. The only other UI readers are
-    alert_renderer (drops the "lost selfdriveState" alert, which replay gaps
-    would otherwise trigger) and scroll_panel2 (a velocity buffer length).
+    The default on AGNOS is the `comma` backend, which opens the display
+    (DRM master) and would fight the live UI. The headless backend renders on
+    the CPU into a framebuffer that gui_app.screen_frame() reads back.
+    Nothing is imported here: application.py reads RECORD/BIG/OFFSCREEN at
+    import, and plugin hooks must be registered before ui_state loads.
     """
-    import openpilot.common.hardware as hw
-    hw.COMMA_HARDWARE = False
+    os.environ["RAYLIB_BACKEND"] = "headless"
+
+
+def _current_frame_image():
+    """The frame just drawn as a PIL RGB image (a copy).
+
+    gui_app.screen_frame() is an (h, w, 4) uint8 RGBA view of the CPU
+    framebuffer, rows bottom-up, overwritten by the next frame. Valid after
+    rl.end_drawing(), i.e. in a ui.post_end_drawing hook.
+    """
+    import numpy as np
+    from PIL import Image
+    from openpilot.system.ui.lib.application import gui_app
+
+    rgb = np.ascontiguousarray(gui_app.screen_frame()[::-1, :, :3])
+    return Image.fromarray(rgb, "RGB")
 
 
 def _register_plugin_hooks(hooks, plugins_dir: str):
@@ -159,9 +172,8 @@ def _register_plugin_hooks(hooks, plugins_dir: str):
         "ui.state_subscriptions",   # adds pluginBusLog to SubMaster
         "ui.state_tick",            # updates plugin state each frame
         "ui.render_overlay",        # draws plugin visuals (speed sign, etc.)
-        "ui.onroad_exp_button",     # experiment button
     }
-    # screen_capture grabs the same render texture as our own recorder
+    # screen_capture reads the same CPU frame as our own recorder
     _SKIP_PLUGINS = {"screen_capture"}
 
     # The first hooks.run() otherwise lazy-loads every enabled plugin
@@ -179,7 +191,7 @@ def _register_plugin_hooks(hooks, plugins_dir: str):
             if not _hooks or _pname in _SKIP_PLUGINS:
                 continue
             # As registry.load_plugin does: hook modules import their siblings
-            # by bare name (ui_mod's on_exp_button imports exp_button).
+            # by bare name.
             _pdir = os.path.join(plugins_dir, _pname)
             if _pdir not in sys.path:
                 sys.path.insert(0, _pdir)
@@ -190,6 +202,58 @@ def _register_plugin_hooks(hooks, plugins_dir: str):
                 hooks.register(_hname, _pname, _fn, _pri)
         except Exception as _e:
             print(f"Warning: plugin {_pname} hook load failed: {_e}", file=sys.stderr)
+
+
+def _make_screenshot_hook(output: str, status_file: str, target_idx: int):
+    """ui.post_end_drawing hook: save the first frame at/after target_idx as a PNG."""
+    done = {"v": False}
+
+    def hook(default):
+        if done["v"]:
+            return
+        from openpilot.system.ui.lib.application import gui_app
+        if gui_app.frame < target_idx:
+            return
+        done["v"] = True
+        tmp = output + ".tmp"
+        _current_frame_image().save(tmp, format="PNG")
+        os.replace(tmp, output)
+        write_status(status_file, {"status": "complete", "output": output})
+
+    return hook
+
+
+def _make_progress_hook(status_file: str, total_sec: float, preview_path: str, fps: int = 20):
+    """ui.post_end_drawing hook: live preview JPEG (~2 fps) and progress status (1 Hz).
+
+    openpilot's gui_app encodes the video itself (setup_env set RECORD=1).
+    """
+    def hook(default):
+        from openpilot.system.ui.lib.application import gui_app
+
+        frame_num = gui_app.frame
+        elapsed = frame_num / fps
+
+        if frame_num % 10 == 0:
+            try:
+                from PIL import Image
+                img = _current_frame_image().resize((960, 480), Image.LANCZOS)
+                tmp = preview_path + ".tmp"
+                img.save(tmp, "JPEG", quality=70)
+                os.rename(tmp, preview_path)
+            except Exception:
+                import traceback
+                traceback.print_exc(file=sys.stderr)
+
+        if frame_num % fps == 0:
+            write_status(status_file, {
+                "status": "rendering",
+                "elapsed_sec": round(min(elapsed, total_sec), 1),
+                "total_sec": total_sec,
+                "phase": "recording",
+            })
+
+    return hook
 
 
 def _partial_output(output: str) -> str:
@@ -205,7 +269,7 @@ def _exit_reason(e: BaseException) -> str:
 
 
 def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Render openpilot HUD video (headless EGL)")
+    parser = argparse.ArgumentParser(description="Render openpilot HUD video (headless CPU)")
     parser.add_argument("--route-name", default=None, help="Unused; screenshot_worker.py still passes it")
     parser.add_argument("--local-id", required=True)
     parser.add_argument("--dongle-id", required=True)
@@ -237,22 +301,12 @@ def main():
         write_status(args.status_file, {"status": "error", "error": "Invalid time range"})
         sys.exit(1)
 
-    # Enable headless EGL rendering
-    os.environ["OPENPILOT_UI_NULL_EGL"] = "1"
-
-    # Inject patched raylib .so (with GLFW null platform support)
-    # Must be done BEFORE importing pyray/raylib
-    patched_lib = "/data/connect-on-device/lib"
-    if os.path.isdir(patched_lib):
-        # Prepend to sys.path so patched raylib module loads first
-        sys.path.insert(0, patched_lib)
+    _use_headless_raylib()
 
     # Setup openpilot path
     if OPENPILOT_DIR not in sys.path:
         sys.path.insert(0, OPENPILOT_DIR)
     os.chdir(OPENPILOT_DIR)
-
-    _force_camera_texture_path()
 
     max_seg = find_max_segment(args.data_dir, args.local_id)
     if max_seg < 0:
@@ -278,7 +332,7 @@ def main():
         route = Route(canonical_name, data_dir=symlink_dir)
 
         if shot_mode:
-            # No RECORD/ffmpeg — a post_end_drawing hook exports one frame as PNG.
+            # No RECORD/ffmpeg -- a post_end_drawing hook exports one frame as PNG.
             os.environ["OFFSCREEN"] = "1"
             os.environ["BIG"] = "1"
         else:
@@ -287,108 +341,46 @@ def main():
                 os.unlink(record_output)
             setup_env(record_output, big=True, headless=True, duration=int(duration))
 
-        # Register plugin hooks — plugins aren't auto-loaded by clip(),
+        # Register plugin hooks -- plugins aren't auto-loaded by clip(),
         # only by the full openpilot manager startup.
         # Must register BEFORE ui_state import so SubMaster includes pluginBusLog.
+        hooks = None
         try:
-            sys.path.insert(0, "/data/plugins-runtime")
+            plugins_dir = PLUGINS_RUNTIME_DIR
+            sys.path.insert(0, plugins_dir)
             from openpilot.selfdrive.plugins.hooks import hooks
 
-            _register_plugin_hooks(hooks, "/data/plugins-runtime")
-
+            _register_plugin_hooks(hooks, plugins_dir)
             print(f"Registered {sum(len(v) for v in hooks._hooks.values())} plugin hooks", file=sys.stderr)
 
             # Monkey-patch plugin bus readers to use SubMaster pluginBusLog
             # instead of live PluginSub sockets (which don't exist during replay)
             _patch_plugin_bus_for_replay()
+        except Exception as e:
+            print(f"Warning: plugin hooks not available: {e}", file=sys.stderr)
 
+        # COD's own hooks need catpilot's hook registry but not any plugin
+        if hooks is not None:
             if shot_mode:
                 # Capture the first frame at/after the target index. Target maps
                 # route-offset to render frames the same way clip() pairs camera
-                # frames with log chunks: frame i ↔ start + i/20 s.
-                _target_idx = min(round((args.screenshot_at - args.start) * 20),
-                                  int(duration * 20) - 1)
-                _shot = {"done": False}
-
-                def _screenshot_hook(default):
-                    if _shot["done"]:
-                        return
-                    from openpilot.system.ui.lib.application import gui_app
-                    import pyray as rl
-                    rt = gui_app._render_texture
-                    if rt is None or gui_app.frame < _target_idx:
-                        return
-                    _shot["done"] = True
-                    image = rl.load_image_from_texture(rt.texture)
-                    rl.image_flip_vertical(image)
-                    w, h = image.width, image.height
-                    rgba = bytes(rl.ffi.buffer(image.data, w * h * 4))
-                    rl.unload_image(image)
-                    from PIL import Image as PILImage
-                    img = PILImage.frombytes("RGBA", (w, h), rgba).convert("RGB")
-                    _tmp = args.output + ".tmp"
-                    img.save(_tmp, format="PNG")
-                    os.replace(_tmp, args.output)
-                    write_status(args.status_file, {"status": "complete", "output": args.output})
-
-                hooks.register("ui.post_end_drawing", "cod_screenshot", _screenshot_hook, 50)
-                print(f"Screenshot capture enabled (frame {_target_idx})", file=sys.stderr)
+                # frames with log chunks: frame i <-> start + i/20 s.
+                target_idx = min(round((args.screenshot_at - args.start) * 20),
+                                 int(duration * 20) - 1)
+                hooks.register("ui.post_end_drawing", "cod_screenshot",
+                               _make_screenshot_hook(args.output, args.status_file, target_idx), 50)
+                print(f"Screenshot capture enabled (frame {target_idx})", file=sys.stderr)
             else:
-                # openpilot's gui_app encodes the video itself (setup_env set
-                # RECORD=1); this hook only adds the live preview and progress.
-                _status_file = args.status_file
-                _total_duration = duration
-                _fps = 20
-                _preview_path = os.path.join(os.path.dirname(args.status_file), "preview.jpg")
+                preview_path = os.path.join(os.path.dirname(args.status_file), "preview.jpg")
                 # Clean up stale preview from previous render
-                for _old in (_preview_path, _preview_path + ".tmp"):
+                for old in (preview_path, preview_path + ".tmp"):
                     try:
-                        os.unlink(_old)
+                        os.unlink(old)
                     except FileNotFoundError:
                         pass
-
-                def _progress_hook(default):
-                    from openpilot.system.ui.lib.application import gui_app
-                    import pyray as rl
-                    rt = gui_app._render_texture
-                    if rt is None:
-                        return
-
-                    frame_num = gui_app.frame
-                    elapsed = frame_num / _fps
-
-                    # Write JPEG preview every 10th frame (~2fps)
-                    # Use PIL instead of raylib export (more reliable with absolute paths)
-                    if frame_num % 10 == 0:
-                        try:
-                            from PIL import Image as PILImage
-                            preview = rl.load_image_from_texture(rt.texture)
-                            rl.image_flip_vertical(preview)
-                            w, h = preview.width, preview.height
-                            rgba = bytes(rl.ffi.buffer(preview.data, w * h * 4))
-                            rl.unload_image(preview)
-                            img = PILImage.frombytes("RGBA", (w, h), rgba).convert("RGB")
-                            img = img.resize((960, 480), PILImage.LANCZOS)
-                            _tmp_path = _preview_path + ".tmp"
-                            img.save(_tmp_path, "JPEG", quality=70)
-                            os.rename(_tmp_path, _preview_path)
-                        except Exception as _prev_err:
-                            import traceback
-                            traceback.print_exc(file=sys.stderr)
-
-                    # Update status every second
-                    if frame_num % _fps == 0:
-                        write_status(_status_file, {
-                            "status": "rendering",
-                            "elapsed_sec": round(min(elapsed, _total_duration), 1),
-                            "total_sec": _total_duration,
-                            "phase": "recording",
-                        })
-
-                hooks.register("ui.post_end_drawing", "cod_progress", _progress_hook, 50)
+                hooks.register("ui.post_end_drawing", "cod_progress",
+                               _make_progress_hook(args.status_file, duration, preview_path), 50)
                 print("Preview + progress enabled", file=sys.stderr)
-        except Exception as e:
-            print(f"Warning: plugin hooks not available: {e}", file=sys.stderr)
 
         # Run the clip renderer
         write_status(args.status_file, {

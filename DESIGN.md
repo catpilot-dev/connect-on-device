@@ -102,17 +102,22 @@ assumptions anywhere else.
 
 ## HUD rendering
 
-`render_clip_headless.py` wraps catpilot's `openpilot/tools/clip/run.py clip()` with a
-patched raylib (GLFW null platform) so it renders without DRM master while
-the live UI keeps running. openpilot's `gui_app` encodes the video itself
-(`setup_env` sets `RECORD=1`; since v0.11.2 upstream ships that recorder, so
+`render_clip_headless.py` wraps catpilot's `openpilot/tools/clip/run.py clip()`.
+Since openpilot v1.0 the UI draws on the CPU through `raylib_nb`; COD selects its
+`headless` backend (`RAYLIB_BACKEND=headless`, set before any UI import; on AGNOS
+the default `comma` backend would open the display), so the render needs no GPU,
+no EGL, no patched raylib and no DRM master, and the live UI keeps running.
+openpilot's `gui_app` encodes the video itself (`setup_env` sets `RECORD=1`, so
 COD must not run a second encoder on the same file). COD's
 `ui.post_end_drawing` hook only writes the live preview JPEG and progress
-status; plugin UI overlays are
-loaded from an allow-list of hooks so rendered video matches what the driver
-saw. `--screenshot-at <sec>` is the single-frame mode: replay a ~3 s window,
-PNG-export the render texture at the target frame, no ffmpeg, no burned-in
-clip overlays.
+status, reading the finished frame with `gui_app.screen_frame()` (an RGBA view,
+rows bottom-up, overwritten by the next frame, so COD flips and copies it); plugin
+UI overlays are loaded from an allow-list of hooks so rendered video matches what
+the driver saw. `--screenshot-at <sec>` is the single-frame mode: replay a ~3 s
+window, PNG-export the CPU frame at the target index, no ffmpeg, no burned-in
+clip overlays. The plugin bus is replayed from the rlog's `pluginBusLog`
+(`PluginSub` is patched); catpilot's `plugin_bus` imports pyzmq, which v1.0 no
+longer ships, so `requirements.txt` pins it (installed by the boot-time check).
 
 The recorder writes to a `.partial.mp4` that is renamed to the cache path
 only on success, so a cached render is always a finished file. One render

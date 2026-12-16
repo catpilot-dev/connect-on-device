@@ -439,9 +439,6 @@ def _stub_render_env(monkeypatch, tmp_path, clip_impl):
     for name in ("openpilot", "openpilot.common", "openpilot.tools", "openpilot.tools.lib",
                  "openpilot.tools.clip"):
         pkg(name)
-    hw = types.ModuleType("openpilot.common.hardware")
-    hw.COMMA_HARDWARE = True
-    monkeypatch.setitem(sys.modules, "openpilot.common.hardware", hw)
     route_mod = types.ModuleType("openpilot.tools.lib.route")
     route_mod.Route = lambda name, data_dir=None: SimpleNamespace(name=name)
     monkeypatch.setitem(sys.modules, "openpilot.tools.lib.route", route_mod)
@@ -522,6 +519,66 @@ def test_partial_naming_matches_handler(tmp_path):
     assert render_clip_headless._partial_output(str(out)) == str(hud_mod._partial_path(out))
 
 
+def test_render_script_needs_raylib_nb_not_pyray(monkeypatch, tmp_path):
+    """v1.0 has raylib_nb; the old `raylib` (pyray) package is not what the UI uses."""
+    (tmp_path / "openpilot/selfdrive/ui").mkdir(parents=True)
+    (tmp_path / "openpilot/selfdrive/ui/ui.py").write_text("")
+    monkeypatch.setattr(hud_mod, "OPENPILOT_DIR", tmp_path)
+    monkeypatch.setitem(sys.modules, "raylib", types.ModuleType("raylib"))
+    monkeypatch.setitem(sys.modules, "raylib_nb", None)  # import raises ImportError
+    assert hud_mod._get_render_script() is None
+    monkeypatch.setitem(sys.modules, "raylib_nb", types.ModuleType("raylib_nb"))
+    assert hud_mod._get_render_script() == hud_mod.RENDER_SCRIPT_HEADLESS
+
+
+def _stub_hook_registry(monkeypatch):
+    """openpilot.selfdrive.plugins.hooks / plugin_bus as plain stubs."""
+    registered = []
+    for name in ("openpilot.selfdrive", "openpilot.selfdrive.plugins"):
+        m = types.ModuleType(name)
+        m.__path__ = []
+        monkeypatch.setitem(sys.modules, name, m)
+    hooks_mod = types.ModuleType("openpilot.selfdrive.plugins.hooks")
+    hooks_mod.hooks = SimpleNamespace(
+        _hooks={}, _loaded=False,
+        register=lambda hook, plugin, fn, priority: registered.append((hook, plugin)))
+    monkeypatch.setitem(sys.modules, "openpilot.selfdrive.plugins.hooks", hooks_mod)
+    bus = types.ModuleType("openpilot.selfdrive.plugins.plugin_bus")
+    bus.PluginSub = object
+    monkeypatch.setitem(sys.modules, "openpilot.selfdrive.plugins.plugin_bus", bus)
+    return registered
+
+
+def test_progress_hook_registered_when_plugins_dir_is_missing(monkeypatch, tmp_path):
+    """A missing plugins-runtime dir (a PC, a fresh install) must not take the
+    live preview and progress hook down with it."""
+    registered = []
+
+    def clip(**kw):
+        registered.extend(_registered)
+        Path(os.environ["RECORD_OUTPUT"]).write_bytes(b"\0" * 5000)
+
+    out, status = _stub_render_env(monkeypatch, tmp_path, clip)
+    _registered = _stub_hook_registry(monkeypatch)
+    monkeypatch.setattr(render_clip_headless, "PLUGINS_RUNTIME_DIR", str(tmp_path / "no-such-dir"))
+    render_clip_headless.main()
+    assert ("ui.post_end_drawing", "cod_progress") in registered
+    assert json.loads(status.read_text())["status"] == "complete"
+
+
+def test_render_selects_headless_raylib_backend(monkeypatch, tmp_path):
+    seen = {}
+
+    def clip(**kw):
+        seen["backend"] = os.environ.get("RAYLIB_BACKEND")
+        Path(os.environ["RECORD_OUTPUT"]).write_bytes(b"\0" * 5000)
+
+    _stub_render_env(monkeypatch, tmp_path, clip)
+    monkeypatch.setenv("RAYLIB_BACKEND", "comma")
+    render_clip_headless.main()
+    assert seen["backend"] == "headless"
+
+
 # ─── 11. catpilot's lazy loader must not re-load every plugin ───────
 
 CATPILOT_HOOKS = Path("/home/oxygen/catpilot-dev/catpilot/openpilot/selfdrive/plugins/hooks.py")
@@ -567,7 +624,7 @@ def test_allow_list_survives_first_hooks_run(monkeypatch, tmp_path):
         (plugins / name / "plugin.json").write_text(json.dumps({"hooks": {
             "ui.render_overlay": {"module": "draw", "function": "draw"}}}))
     (plugins / "screen_capture" / "draw.py").write_text("def draw(v):\n    return v\n")
-    # like ui_mod's on_exp_button: a bare import of a sibling module at call time
+    # like a plugin hook module importing its sibling: a bare import of a sibling module at call time
     (plugins / "codtest_overlay" / "draw.py").write_text(
         "def draw(v):\n    from codtest_sibling import VALUE\n    return VALUE\n")
     (plugins / "codtest_overlay" / "codtest_sibling.py").write_text("VALUE = 'drawn'\n")

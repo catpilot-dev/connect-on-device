@@ -47,10 +47,11 @@ STDERR_TAIL_BYTES = 300
 def _get_render_script() -> Path | None:
     """Get the headless render script, or None if it can't run here.
 
-    Requires the raylib package and the openpilot UI script.
+    Requires raylib_nb (openpilot v1.0's raylib bindings, with the headless
+    backend the render uses) and the openpilot UI script.
     """
     try:
-        import raylib
+        import raylib_nb  # noqa: F401
     except ImportError:
         return None
     if not (OPENPILOT_DIR / "openpilot/selfdrive/ui/ui.py").is_file():
@@ -196,7 +197,7 @@ async def handle_hud_prerender(request: web.Request) -> web.Response:
 
     if not _is_render_available():
         raise web.HTTPServiceUnavailable(
-            text=json.dumps({"error": "HUD rendering not available (missing raylib or ui.py)"}))
+            text=json.dumps({"error": "HUD rendering not available (missing raylib_nb or ui.py)"}))
 
     estimates = {
         "estimated_mb": round(duration * EST_BITRATE_MBPS / 8),
