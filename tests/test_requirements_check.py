@@ -41,3 +41,12 @@ def test_repo_requirements_parse():
     """Every line in the shipped requirements.txt must parse."""
     reqs = rc.parse(rc.DEFAULT_PATH)
     assert "aiohttp" in {r.name for r in reqs}
+
+
+def test_repo_requirements_guarantee_pyzmq():
+    """v1.0 dropped pyzmq from openpilot's lock; catpilot's plugin_bus needs it
+    (the boot-time check is what puts it back), pinned like catpilot's uv.lock."""
+    import requirements_check
+    reqs = [r for r in requirements_check.parse(requirements_check.DEFAULT_PATH) if r.name == "pyzmq"]
+    assert len(reqs) == 1
+    assert str(reqs[0].specifier) == "==27.2.0"

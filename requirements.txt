@@ -53,6 +53,15 @@ yarl==1.24.2
 # (13.x when checked 2026-11-08) on devices that already work.
 pillow>=12.1.1
 
+# pyzmq (2026-12-16, openpilot v1.0). v1.0 removed pyzmq from openpilot's lock
+# (#39157), but catpilot's plugin bus (openpilot/selfdrive/plugins/plugin_bus.py)
+# still imports zmq, and the HUD/screenshot render patches that module to replay
+# pluginBusLog from rlogs. Without pyzmq the import fails and the render loses
+# every plugin overlay. Pinned to catpilot's uv.lock (27.2.0, cp312 aarch64
+# manylinux wheel) so this check and the plugins repo's install.sh agree and
+# neither reinstalls the other's version.
+pyzmq==27.2.0
+
 # Provided by the openpilot venv, NOT installed here (listed for documentation):
 #   numpy      — openpilot core dep (log_parser / render_clip use it)
 #   attrs      — aiohttp dep, satisfied by other openpilot packages
