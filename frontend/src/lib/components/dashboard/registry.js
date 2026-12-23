@@ -48,7 +48,7 @@ export const WIDGET_REGISTRY = [
     colors: ['#22c55e', '#22c55e', '#eab308', '#ef4444'] },
   { id: 'curve_comfort', label: 'Curve Comfort', category: 'Settings',
     type: 'cycle', paramKey: 'MapdCurveTargetLatAccel',
-    values: ['0', '1', '2', '3'], labels: ['1.5', '2.0', '2.5', '3.0'], unit: 'm/s²',
+    values: ['0', '2.0', '2.5', '3.0'], labels: ['1.8', '2.0', '2.5', '3.0'], unit: 'm/s²',
     colors: ['#22c55e', '#22c55e', '#eab308', '#ef4444'] },
 
   // ── Sparkline Charts ──
