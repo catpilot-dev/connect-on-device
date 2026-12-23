@@ -5,7 +5,8 @@ import sys
 from aiohttp import web
 
 from config import OPENPILOT_DIR as _OPENPILOT_DIR, PARAMS_DIR
-from handler_helpers import error_response, parse_json, read_param, write_param, read_plugin_param, write_plugin_param
+from handler_helpers import (error_response, parse_json, plugin_installed, read_param, read_plugin_param,
+                             write_param, write_plugin_param)
 from handlers.middleware import is_onroad
 
 logger = logging.getLogger("connect")
@@ -137,12 +138,30 @@ async def handle_toggles_set(request: web.Request) -> web.Response:
 
 PARAMS = {
     "LongitudinalPersonality": {"type": "int", "label": "Driving Personality", "default": 2},
+    # speedlimitd's curve target in m/s2, "0" = its default. The options are the dashboard tile's.
+    "MapdCurveTargetLatAccel": {"type": "choice", "label": "Curve Comfort", "plugin": "speedlimitd",
+                                "choices": ("0", "1.5", "2.0")},
 }
 
+
+def _read_choice(meta, key):
+    """The option the stored number stands for, or None when it is none of them."""
+    raw = read_plugin_param(meta["plugin"], key) or "0"
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return next((c for c in meta["choices"] if float(c) == value), None)
+
+
 async def handle_params_get(request: web.Request) -> web.Response:
-    """GET /v1/params — read openpilot params from /data/params/d/."""
+    """GET /v1/params — the dashboard tiles' settings (openpilot params and plugin params)."""
     result = {}
     for key, meta in PARAMS.items():
+        if meta["type"] == "choice":
+            if plugin_installed(meta["plugin"]):
+                result[key] = _read_choice(meta, key)
+            continue
         raw = read_param(key)
         if meta["type"] == "bool":
             result[key] = raw == "1"
@@ -161,6 +180,13 @@ async def handle_params_set(request: web.Request) -> web.Response:
     if key not in PARAMS:
         raise web.HTTPBadRequest(text=json.dumps({"error": f"Unknown param: {key}"}))
     meta = PARAMS[key]
+    if meta["type"] == "choice":
+        if not plugin_installed(meta["plugin"]):
+            return error_response(f"Plugin not installed: {meta['plugin']}", 404)
+        if not isinstance(value, str) or value not in meta["choices"]:
+            raise web.HTTPBadRequest(text=json.dumps({"error": f"{key} must be one of {list(meta['choices'])}"}))
+        write_plugin_param(meta["plugin"], key, value)
+        return web.json_response({"status": "ok", "key": key, "value": value})
     if meta["type"] == "bool":
         raw = "1" if value else "0"
     else:

@@ -4,7 +4,8 @@
 
   let { paramKey = '', values = [], labels = [], colors = [], unit = '' } = $props()
 
-  let idx = $state(0)
+  let idx = $state(-1)      // -1: not read yet, or not one of the options ('?')
+  let loaded = $state(false) // no tap before the stored value is known
   let saving = $state(false)
 
   const displayLabels = $derived(labels.length ? labels : values.map(String))
@@ -21,11 +22,12 @@
         const i = values.findIndex(v => String(v) === stored)
         if (i >= 0) idx = i
       }
+      loaded = true
     } catch {}
   })
 
   async function cycle() {
-    if (saving) return
+    if (saving || !loaded) return
     saving = true
     const next = (idx + 1) % values.length
     try {
@@ -36,7 +38,7 @@
   }
 </script>
 
-<button class="cycle-widget" onclick={cycle} disabled={saving}>
+<button class="cycle-widget" onclick={cycle} disabled={saving || !loaded}>
   {#if unit}
     <span class="cycle-unit">{unit}</span>
   {/if}

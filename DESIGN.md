@@ -47,7 +47,7 @@ connect-on-device/
 │   ├── software.py         # openpilot update lifecycle
 │   ├── models.py           # Driving model management
 │   ├── tiles.py            # OSM tile endpoints
-│   ├── params.py           # Device params & toggles
+│   ├── params.py           # Device params & toggles, dashboard settings tiles
 │   └── ssh_keys.py         # SSH key management
 ├── frontend/               # Svelte 5 + Vite + Tailwind (source)
 ├── static/                 # Built frontend (gitignored; served by aiohttp)

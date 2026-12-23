@@ -42,14 +42,10 @@ export const WIDGET_REGISTRY = [
     type: 'cycle', paramKey: 'LongitudinalPersonality',
     values: ['2', '1', '0'], labels: ['Relaxed', 'Standard', 'Aggressive'],
     colors: ['#3b82f6', '#22c55e', '#eab308'] },
-  { id: 'speed_offset', label: 'Speed Offset', category: 'Settings',
-    type: 'cycle', paramKey: 'MapdSpeedLimitOffsetPercent',
-    values: ['0', '5', '10', '15'], unit: '%',
-    colors: ['#22c55e', '#22c55e', '#eab308', '#ef4444'] },
   { id: 'curve_comfort', label: 'Curve Comfort', category: 'Settings',
     type: 'cycle', paramKey: 'MapdCurveTargetLatAccel',
-    values: ['0', '2.0', '2.5', '3.0'], labels: ['1.8', '2.0', '2.5', '3.0'], unit: 'm/s²',
-    colors: ['#22c55e', '#22c55e', '#eab308', '#ef4444'] },
+    values: ['1.5', '0', '2.0'], labels: ['1.5', '1.8', '2.0'], unit: 'm/s²',
+    colors: ['#3b82f6', '#22c55e', '#eab308'] },
 
   // ── Sparkline Charts ──
   { id: 'speed_chart', label: 'Speed Chart', icon: ICONS.chart, category: 'Charts',
@@ -76,7 +72,9 @@ export function loadLayout() {
     const stored = localStorage.getItem(STORAGE_KEY)
     if (stored) {
       const parsed = JSON.parse(stored)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+      // a removed tile can still be in a saved layout
+      const known = Array.isArray(parsed) ? parsed.filter(id => WIDGET_REGISTRY.some(w => w.id === id)) : []
+      if (known.length > 0) return known
     }
   } catch {}
   return [...DEFAULT_LAYOUT]

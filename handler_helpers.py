@@ -93,6 +93,10 @@ def read_plugin_param(plugin_id, key, default=""):
         return default
 
 
+def plugin_installed(plugin_id):
+    return Path(f"{PLUGINS_RUNTIME_DIR}/{plugin_id}").is_dir()
+
+
 def write_plugin_param(plugin_id, key, value):
     """Write a plugin param to plugins runtime data dir."""
     data_dir = Path(f"{PLUGINS_RUNTIME_DIR}/{plugin_id}/data")
