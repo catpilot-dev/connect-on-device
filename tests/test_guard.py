@@ -1,10 +1,13 @@
 """The test sandbox itself: see guard.py."""
 
 import asyncio
+import io
 import os
 import socket
 import subprocess
+import tarfile
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -96,6 +99,31 @@ class TestFiles:
     for d in (updates_module.COD_DIR, updates_module.PLUGIN_REPO_DIR, updates_module.OPENPILOT_DIR):
       assert d.startswith(str(isolate_install_dirs))
     assert updates_module.VERSION_FILE.startswith(str(isolate_install_dirs))
+
+
+@pytest.mark.asyncio
+async def test_an_update_cannot_be_unpacked_over_the_checkout(refused):
+  """What the sandbox is for, with every other protection taken away."""
+  buf = io.BytesIO()
+  with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+    info = tarfile.TarInfo("connect-on-device/VERSION")
+    info.size = 6
+    tar.addfile(info, io.BytesIO(b"9.9.9\n"))
+  resp = AsyncMock()
+  resp.status = 200
+  resp.read = AsyncMock(return_value=buf.getvalue())
+  session = AsyncMock()
+  session.get = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=resp),
+                                                 __aexit__=AsyncMock(return_value=False)))
+  ctx = AsyncMock(__aenter__=AsyncMock(return_value=session), __aexit__=AsyncMock(return_value=False))
+  version_before = (REPO / "VERSION").read_text()
+
+  with patch("aiohttp.ClientSession", return_value=ctx), patch("handlers.updates.COD_DIR", str(REPO)):
+    assert await updates_module._apply_cod_update({'download_url': 'https://x/y.tar.gz'}) is False
+
+  assert (REPO / "VERSION").read_text() == version_before
+  assert not list(REPO.glob(".*.cod-*"))
+  assert any(str(REPO) in t for t in refused())
 
 
 class TestProcesses:
