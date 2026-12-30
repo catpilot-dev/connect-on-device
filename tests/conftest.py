@@ -10,6 +10,67 @@ import pytest
 # Ensure the app package is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tests import guard
+
+guard.install()
+
+
+# ─── Sandbox: no network, no writes outside the temp dir ────────────
+
+def pytest_configure(config):
+    if config.option.basetemp:
+        guard.add_temp_root(config.option.basetemp)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    """Guard files for the whole of each test, fixtures of any scope included."""
+    guard.guard_files(True)
+    try:
+        yield
+    finally:
+        guard.guard_files(False)
+
+
+@pytest.fixture(autouse=True)
+def sandbox():
+    """Fail a test that tried to leave the sandbox, even if the code swallowed it."""
+    seen = len(guard.violations)
+    yield
+    if len(guard.violations) > seen:
+        tried = guard.violations[seen:]
+        del guard.violations[seen:]
+        pytest.fail("test left the sandbox: " + "; ".join(tried), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def isolate_install_dirs(tmp_path, monkeypatch):
+    """Point every directory an update or plugin install writes to at tmp.
+
+    Unpatched, COD_DIR is this checkout and the others are the live install on
+    a device, where git and install.sh (child processes) would rewrite them.
+    """
+    root = tmp_path / "install"
+    cod, plugins, openpilot, runtime = (root / n for n in ("cod", "plugins", "openpilot", "plugins-runtime"))
+    for d in (cod, plugins, openpilot, runtime):
+        d.mkdir(parents=True)
+    build_hash = str(root / "plugin_build_hash")
+    for module, values in (
+        ("handlers.updates", {"COD_DIR": str(cod), "VERSION_FILE": str(cod / "VERSION"),
+                              "PLUGIN_REPO_DIR": str(plugins), "OPENPILOT_DIR": str(openpilot),
+                              "BUILD_HASH_FILE": build_hash}),
+        ("handlers.plugins", {"PLUGINS_REPO_DIR": str(plugins), "OPENPILOT_DIR": str(openpilot),
+                              "PLUGINS_RUNTIME_DIR": str(runtime), "BUILD_HASH_FILE": build_hash}),
+    ):
+        for name, value in values.items():
+            monkeypatch.setattr(f"{module}.{name}", value)
+    # The clip store deletes files; server.create_app reads this from config.
+    clips = str(root / "cod_clips")
+    monkeypatch.setenv("COD_CLIPS_DIR", clips)
+    monkeypatch.setattr("config.COD_CLIPS_DIR", clips)
+    monkeypatch.setattr("server.COD_CLIPS_DIR", clips)   # imported by name
+    return root
+
 
 # ─── Param isolation ────────────────────────────────────────────────
 

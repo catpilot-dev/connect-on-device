@@ -574,7 +574,10 @@ class TestOnroadGuard:
     async def test_reaches_handler_while_offroad(self, client, method, path):
         """Offroad the guard must be transparent — any status but 409."""
         c = await client
-        with patch("handlers.middleware.is_onroad", return_value=False):
+        # updates/apply would otherwise ask GitHub and install what it finds.
+        with patch("handlers.middleware.is_onroad", return_value=False), \
+             patch("handlers.updates._check_cod_release", return_value=None), \
+             patch("handlers.updates._check_plugins", return_value=None):
             resp = await getattr(c, method)(path, json={})
         assert resp.status != 409, f"{path} was refused while offroad"
 

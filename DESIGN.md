@@ -221,12 +221,22 @@ python server.py --data-dir ~/driving_data/data --port 8082
 # Frontend with hot reload (proxies API to :8082)
 cd frontend && npm install && npm run dev
 
-# Tests — conftest isolates device params so nothing touches real hardware
+# Tests — sandboxed, see below
 python -m pytest tests/
 
 # Deploy working tree to a device (builds frontend, rsyncs, restarts)
 ./deploy_dev.sh [host]
 ```
+
+The suite runs in a sandbox (`tests/guard.py`, a Python audit hook): a test
+that opens a non-loopback connection, resolves a remote name, changes a file
+outside the temp dir (or anything in the checkout) or spawns curl, sudo, pip
+and the like fails, even if the code under test swallowed the error. Device
+params and the directories updates and plugin installs write to point at tmp.
+It matters because COD updates itself from GitHub: an unmocked update test
+could unpack a published release over the checkout or the live install. Child
+processes are not covered by the hook; they get git restricted to local
+remotes, pip without an index and a dead HTTP proxy.
 
 A pre-push hook runs the full test suite. `deploy_dev.sh` syncs the working
 tree (dev iteration); releases are always built from committed sources via
