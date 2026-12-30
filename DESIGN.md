@@ -198,9 +198,10 @@ driving.
 ## Updates & releases
 
 COD self-updates from GitHub releases, **channel-aware**: the checker lists
-releases and picks the highest version matching the local VERSION's `X.Y.Z`
-prefix (bootstrap `vX.Y.Z` sorts below every rolling `vX.Y.Z-YYYY.MM.DD`,
-rolling releases sort by date) — never the globally latest release, which
+releases and picks the highest version on the local VERSION's channel, the
+part before the date: `X.Y` or `X.Y.Z`, compared as a whole name, so `1.0`
+and `1.0.1` never update into each other (bootstrap `vX.Y[.Z]` sorts below
+every rolling `vX.Y[.Z]-YYYY.MM.DD`, rolling releases sort by date) — never the globally latest release, which
 may target a different catpilot base — and offers it only when it is
 strictly newer than VERSION. Before a release is swapped in, its
 `requirements.txt` is checked with `requirements_check.py` and anything

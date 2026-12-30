@@ -1,10 +1,10 @@
 #!/bin/bash
 # Build a COD release tarball (see plugins repo: docs/RELEASE_PROCESS.md).
 #
-#   ./make_release.sh            bootstrap release:  cod-vX.Y.Z.tar.gz
-#   ./make_release.sh --rolling  rolling release:    cod-vX.Y.Z-YYYY.MM.DD.tar.gz
+#   ./make_release.sh            bootstrap release:  cod-vX.Y[.Z].tar.gz
+#   ./make_release.sh --rolling  rolling release:    cod-vX.Y[.Z]-YYYY.MM.DD.tar.gz
 #
-# The channel (X.Y.Z) comes from the repo VERSION file. The tarball contains a
+# The channel (X.Y or X.Y.Z, e.g. 1.0 or 1.0.1) comes from the repo VERSION file. The tarball contains a
 # single top-level connect-on-device/ directory with the complete runtime —
 # git-tracked sources only (never local working-tree edits) plus a freshly
 # built static/ — matching what first_boot_setup.sh copies wholesale and what
@@ -15,8 +15,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CHANNEL=$(cut -d- -f1 VERSION)
-if ! [[ "$CHANNEL" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "VERSION file does not start with X.Y.Z (got: $(cat VERSION))" >&2
+if ! [[ "$CHANNEL" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "VERSION file does not start with X.Y or X.Y.Z (got: $(cat VERSION))" >&2
   exit 1
 fi
 

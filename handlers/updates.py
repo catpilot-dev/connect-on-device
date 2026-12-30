@@ -52,28 +52,29 @@ def _parse_version(tag):
 
 
 def _channel(version):
-    """Channel prefix of a version: 'X.Y.Z' from 'X.Y.Z' or 'X.Y.Z-YYYY.MM.DD'.
+    """Channel of a version: everything before the date, 'X.Y' or 'X.Y.Z'.
 
     The channel is the catpilot release the build targets (see
-    plugins/docs/RELEASE_PROCESS.md) — bootstrap releases are tagged vX.Y.Z,
-    rolling releases vX.Y.Z-YYYY.MM.DD on the same channel.
+    plugins/docs/RELEASE_PROCESS.md) — bootstrap releases are tagged vX.Y[.Z],
+    rolling releases vX.Y[.Z]-YYYY.MM.DD on the same channel. Channels are
+    compared as whole names: 1.0 and 1.0.1 are different releases.
     """
     return version.split('-', 1)[0]
 
 
-_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)(?:-(\d{4})\.(\d{2})\.(\d{2}))?')
+_VERSION_RE = re.compile(r'(\d+)\.(\d+)(?:\.(\d+))?(?:-(\d{4})\.(\d{2})\.(\d{2}))?')
 
 
 def _version_key(version):
-    """Sort key for 'X.Y.Z' or 'X.Y.Z-YYYY.MM.DD'; None if it doesn't parse.
+    """Sort key for 'X.Y[.Z]' or 'X.Y[.Z]-YYYY.MM.DD'; None if it doesn't parse.
 
-    A bootstrap X.Y.Z sorts below every rolling X.Y.Z-YYYY.MM.DD of the same
-    channel; rolling releases sort by date.
+    A bootstrap release sorts below every rolling release of the same channel;
+    rolling releases sort by date.
     """
     m = _VERSION_RE.fullmatch(version)
     if not m:
         return None
-    base = tuple(int(g) for g in m.group(1, 2, 3))
+    base = tuple(int(g) for g in m.group(1, 2, 3) if g is not None)
     if m.group(4) is None:
         return base, (0,)
     return base, (1,) + tuple(int(g) for g in m.group(4, 5, 6))
@@ -118,8 +119,8 @@ def _is_newer(candidate, local):
 async def _check_cod_release():
     """Check GitHub releases for a newer COD version on this device's channel.
 
-    Only releases matching the local channel (vX.Y.Z or vX.Y.Z-YYYY.MM.DD with
-    the same X.Y.Z) are considered — never the globally latest release, which
+    Only releases matching the local channel (vX.Y[.Z] or
+    vX.Y[.Z]-YYYY.MM.DD with the same X.Y[.Z]) are considered — never the globally latest release, which
     may target a newer catpilot base. Returns status dict or None on failure.
     """
     local = _read_local_version()

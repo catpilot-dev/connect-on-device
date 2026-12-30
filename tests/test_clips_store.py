@@ -6,9 +6,11 @@ def test_config_exposes_clip_paths():
     assert config.COD_CLIPS_DIR == os.getenv("COD_CLIPS_DIR", "/data/media/0/cod_clips")
     assert config.ENCODERD_BIN.endswith("openpilot/system/loggerd/encoderd")
 
-def test_version_is_0_11_2():
+def test_version_file_is_a_release_name():
     from pathlib import Path
-    assert Path(__file__).resolve().parent.parent.joinpath("VERSION").read_text().strip() == "0.11.2"
+    from handlers.updates import _version_key
+    text = Path(__file__).resolve().parent.parent.joinpath("VERSION").read_text().strip()
+    assert _version_key(text) is not None, f"not X.Y[.Z][-YYYY.MM.DD]: {text!r}"
 
 
 import json, pytest
