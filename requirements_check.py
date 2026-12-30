@@ -24,17 +24,22 @@ def parse(path):
     return reqs
 
 
-def unmet(path):
+def unmet_requirements(path):
+    """(requirement, why) for every entry the environment doesn't satisfy."""
     missing = []
     for req in parse(path):
         try:
             have = version(req.name)
         except PackageNotFoundError:
-            missing.append(f"{req} (missing)")
+            missing.append((req, "missing"))
             continue
         if not req.specifier.contains(have, prereleases=True):
-            missing.append(f"{req} (have {have})")
+            missing.append((req, f"have {have}"))
     return missing
+
+
+def unmet(path):
+    return [f"{req} ({why})" for req, why in unmet_requirements(path)]
 
 
 def main(argv=None):

@@ -34,6 +34,8 @@ connect-on-device/
 ├── clips.py                # Dashcam clip queue, sidecars, encode worker
 ├── render_clip_headless.py # Headless HUD renderer (clip + screenshot modes)
 ├── tile_manager.py         # Offline OSM tile manifest, download (sha256, atomic swap), delete
+├── requirements_check.py   # Which requirements.txt entries the venv lacks
+├── payload_install.py      # Offline install of those from a release's wheels
 ├── health.py               # Startup + periodic self-checks
 ├── handlers/               # REST API handlers
 │   ├── middleware.py       # CORS + onroad safety guard
@@ -194,6 +196,21 @@ are purged regardless.
 Caches (HUD renders, media, screenshots) have their own size caps; those
 sweeps wait for an offroad pass, since nothing fills the caches while
 driving.
+
+## Boot-time requirements
+
+`setup_service.sh` runs `requirements_check.py` at every boot; pip (and the
+rootfs remount) runs only when something in `requirements.txt` is unmet. The
+first boot of a catpilot release must not depend on Wi-Fi, so a release
+branch ships the wheels in the openpilot tree:
+`/data/openpilot/payload/wheels/*.whl`, with their sha256 under `wheels` in
+`payload/manifest.json`. `payload_install.py` puts only the wheels whose
+sha256 matches into a temporary directory and installs the unmet requirements
+from it with `pip --no-index --find-links`; if pip rejects the whole set
+(one wheel missing or unusable), it retries them one by one. The network pip
+runs only for what is still unmet, and fetches only that. Without a
+`payload/` directory (`dev`, PC checkouts) boot behaves as if this did not
+exist. A COD self-update installs new pins from the network as before.
 
 ## Updates & releases
 
