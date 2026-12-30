@@ -145,8 +145,15 @@ STUBS = {
 [ "$1" = "-n" ] && shift
 [ "$1" = "timeout" ] && shift 2
 case "$1" in *python*) shift; exec "$FAKE_PY" "$@" ;; esac
+# setcap writes to /usr/bin: it fails while / is read-only
+case "$*" in
+  "mount -o remount,rw /") touch "$STATE/rw" ;;
+  "mount -o remount,ro /") rm -f "$STATE/rw" ;;
+  setcap*) [ -e "$STATE/rw" ] || exit 1; touch "$STATE/cap" ;;
+esac
 exit 0""",
-  "findmnt": "echo ro,relatime",
+  "findmnt": '[ -e "$STATE/rw" ] && echo rw,relatime || echo ro,relatime',
+  "getcap": '[ -e "$STATE/cap" ] && echo "$1 cap_net_bind_service=ep"; exit 0',
   # the avahi probe reads this host's config; keep it out of the test
   "grep": 'case "$*" in *avahi*) exit 1 ;; esac\nexec /usr/bin/grep "$@"',
   "hostname": "echo catpilot",
@@ -256,6 +263,7 @@ def _todays_pip_call(device):
 class TestFirstBoot:
   def test_complete_payload_needs_no_network(self, device):
     device.ship("codfake-a", "codfake-b", "codfake-dep")
+    (device.state / "cap").touch()
     device.boot()
     assert device.installed() == ALL, device.log()
     assert device.network_calls() == []
@@ -281,6 +289,7 @@ class TestFirstBoot:
     assert len(device.network_calls()) == 1
 
   def test_no_payload_is_todays_behaviour(self, device):
+    (device.state / "cap").touch()
     device.boot()
     assert device.installed() == ALL, device.log()
     assert device.pip_calls() == [_todays_pip_call(device)]
@@ -301,3 +310,31 @@ class TestFirstBoot:
     device.boot()
     assert device.pip_calls() == []
     assert device.mounts() == []
+
+
+class TestRootStaysReadOnly:
+  """/ is mounted ro by AGNOS; every step that opens it closes it again."""
+
+  def _setcaps(self, device):
+    return [c for c in device._lines("sudo.log") if c.startswith("setcap")]
+
+  def test_first_boot_sets_the_capability_and_closes_root(self, device):
+    device.ship("codfake-a", "codfake-b", "codfake-dep")
+    device.boot()
+    assert (device.state / "cap").exists()
+    assert not (device.state / "rw").exists()
+
+  def test_later_boots_do_not_touch_root(self, device):
+    device.ship("codfake-a", "codfake-b", "codfake-dep")
+    device.boot()
+    (device.state / "sudo.log").unlink()
+    device.boot()
+    assert self._setcaps(device) == []
+    assert device.mounts() == []
+
+  def test_a_writable_root_is_left_writable(self, device):
+    device.ship("codfake-a", "codfake-b", "codfake-dep")
+    (device.state / "rw").touch()
+    device.boot()
+    assert device.mounts() == []
+    assert (device.state / "rw").exists()
